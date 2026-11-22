@@ -17,14 +17,14 @@ import subprocess
 from dataclasses import dataclass
 
 from macosctl import policy as policy_module
+from macosctl.plist import LOG_ROTATE_LABEL
+from macosctl.render import size_bytes
 from macosctl.collect import parse_disabled_overrides
 from macosctl.confd import PROCESS_TYPES
 from macosctl.manifest import Defaults, Service
 
 LABEL_PATTERN = re.compile(r"^com\.korellas\.[a-z0-9-]{1,40}$")
 WEBTOP_LABEL = "com.webtop"
-
-_UNIT = {"GB": 1, "G": 1, "TB": 1024, "T": 1024, "MB": 1 / 1024, "M": 1 / 1024}
 
 
 @dataclass(frozen=True)
@@ -33,15 +33,6 @@ class Problem:
     service: str
     detail: str
     fatal: bool = True
-
-
-def _budget_gb(text: str | None) -> float:
-    if not text:
-        return 0.0
-    match = re.fullmatch(r"\s*([\d.]+)\s*([A-Za-z]+)\s*", text)
-    if not match:
-        return 0.0
-    return float(match.group(1)) * _UNIT.get(match.group(2).upper(), 0)
 
 
 def _physical_memory_gb() -> float | None:
@@ -97,7 +88,11 @@ def check(
     seen_labels: dict[str, str] = {}
     seen_ports: dict[int, str] = {}
 
+    boot_disabled = _boot_disabled_labels()
+    total_bytes = 0
     for svc in services:
+        if svc.name == "log-rotate" or svc.label == LOG_ROTATE_LABEL:
+            problems.append(Problem("reserved-log-rotate", svc.name, "로그 회전 작업의 예약 이름 또는 라벨이다"))
         if getattr(svc, "user", None) == "root":
             problems.append(
                 Problem(
@@ -171,20 +166,22 @@ def check(
                 Problem("inconsistent-port", svc.name,
                         f"port={svc.port}인데 env.PORT={env['PORT']}다")
             )
-        if "MEMORY_BUDGET" in env and svc.mem_budget:
-            if _budget_gb(env["MEMORY_BUDGET"]) != _budget_gb(svc.mem_budget):
-                problems.append(
-                    Problem("inconsistent-budget", svc.name,
-                            f"mem_budget={svc.mem_budget}인데 "
-                            f"env.MEMORY_BUDGET={env['MEMORY_BUDGET']}다")
-                )
+        try:
+            budget = size_bytes(svc.mem_budget)
+            if "MEMORY_BUDGET" in env:
+                env_budget = size_bytes(env["MEMORY_BUDGET"])
+                if budget is not None and env_budget != budget:
+                    problems.append(Problem(
+                        "inconsistent-budget", svc.name,
+                        "mem_budget과 env.MEMORY_BUDGET가 다르다",
+                    ))
+        except (TypeError, ValueError) as exc:
+            problems.append(Problem("bad-budget", svc.name, str(exc)))
+            continue
+        if svc.managed and svc.label not in boot_disabled and budget is not None:
+            total_bytes += budget
 
-    boot_disabled = _boot_disabled_labels()
-    total = sum(
-        _budget_gb(s.mem_budget)
-        for s in services
-        if s.managed and s.label not in boot_disabled
-    )
+    total = total_bytes / (1024 ** 3)
     physical_memory_gb = _physical_memory_gb()
     if physical_memory_gb is not None and total > physical_memory_gb:
         problems.append(

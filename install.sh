@@ -180,6 +180,51 @@ require_privilege() {
     fi
 }
 
+# Pin the installed helper to an isolated interpreter under root control.
+# The CLI and installer can continue to use the caller's Python environment.
+helper_runtime() {
+    python3 - <<'PY'
+import subprocess
+import sys
+from pathlib import Path
+
+def trusted(path):
+    for entry in (path, *path.parents):
+        try:
+            info = entry.stat()
+        except FileNotFoundError:
+            continue  # Python includes a prospective stdlib zip in sys.path.
+        if info.st_uid != 0 or info.st_mode & 0o022:
+            raise ValueError(f"신뢰할 수 없는 Python 경로: {entry}")
+
+clt = Path("/Library/Developer/CommandLineTools/usr/bin/python3")
+selected = clt if clt.is_file() else Path(sys.executable)
+try:
+    binary = selected.resolve(strict=True)
+    if any(char.isspace() for char in str(binary)):
+        raise ValueError(f"shebang에 사용할 수 없는 인터프리터 경로: {binary}")
+    trusted(binary)
+    probe = subprocess.run(
+        [str(binary), "-IS", "-c", "import sys; print('\\n'.join(sys.path))"],
+        env={"PATH": "/usr/bin:/bin"}, capture_output=True, text=True, check=True,
+    )
+    for item in probe.stdout.splitlines():
+        directory = Path(item)
+        if not directory.is_absolute():
+            raise ValueError(f"Python 모듈 경로가 상대 경로다: {item}")
+        trusted(directory)
+        trusted(directory.resolve())
+    print(binary)
+except (OSError, ValueError, subprocess.SubprocessError) as exc:
+    raise SystemExit(f"helper Python 검증 실패: {exc}")
+PY
+}
+
+installed_helper() {
+    printf '#!%s -IS\n' "$HELPER_PYTHON"
+    /usr/bin/tail -n +2 "$1"
+}
+
 remove_integration() {
     local path
     # Resolve every target before removing the first one.  A path replaced by
@@ -196,7 +241,9 @@ remove_integration() {
         fi
     done
     if [[ -f "$SVCCTL_PATH" ]] && ! cmp -s "$SVCCTL_SOURCE" "$SVCCTL_PATH"; then
-        die "설치본과 다른 macosctl-helper라 제거하지 않는다: $SVCCTL_PATH"
+        HELPER_PYTHON="$(helper_runtime)" || die "helper Python을 확인할 수 없다"
+        cmp -s <(installed_helper "$SVCCTL_SOURCE") "$SVCCTL_PATH" \
+            || die "설치본과 다른 macosctl-helper라 제거하지 않는다: $SVCCTL_PATH"
     fi
     if [[ -f "$SUDOERS_PATH" ]]; then
         python3 - "$SUDOERS_PATH" "$POLICY_PATH" <<'PY' \
@@ -260,12 +307,13 @@ cleanup_snapshot() {
 }
 trap cleanup_snapshot EXIT INT TERM
 
+HELPER_PYTHON="$(helper_runtime)" || die "helper Python을 확인할 수 없다"
 SVCCTL_AUDIT_PATH="$SVCCTL_SOURCE"
 if [[ "$DRY_RUN" -eq 0 ]]; then
     SVCCTL_SNAPSHOT_DIR="$(mktemp -d /tmp/macosctl-install.XXXXXX)" \
         || die "macosctl-helper 감사 snapshot을 만들 수 없다"
     SVCCTL_AUDIT_PATH="${SVCCTL_SNAPSHOT_DIR}/macosctl-helper"
-    /bin/cp "$SVCCTL_SOURCE" "$SVCCTL_AUDIT_PATH" \
+    installed_helper "$SVCCTL_SOURCE" > "$SVCCTL_AUDIT_PATH" \
         || die "macosctl-helper 감사 snapshot을 복사할 수 없다"
     /bin/chmod 0600 "$SVCCTL_AUDIT_PATH"
 fi

@@ -216,7 +216,7 @@ def test_cli_noop_with_missing_inventory_does_not_create_or_adopt_it():
              mock.patch.object(validate, "check", return_value=()), \
              mock.patch.object(validate, "has_fatal", return_value=False), \
              mock.patch.object(apply, "build_plan", return_value=plan), \
-             mock.patch.object(namespace["render"], "write", side_effect=lambda _: renders.append(1)), \
+             mock.patch.object(namespace["render"], "write_payload", side_effect=lambda _: renders.append(1)), \
              mock.patch.dict(inner.__globals__, {
                  "_read_policy_for_apply": lambda args: object(),
              }):
@@ -316,7 +316,7 @@ def test_cli_writer_lock_covers_load_migration_plan_execute_and_render():
          mock.patch.object(apply, "writer_locked", side_effect=writer), \
          mock.patch.object(apply, "build_plan", side_effect=built), \
          mock.patch.object(apply, "_execute_unlocked", side_effect=executed), \
-         mock.patch.object(namespace["render"], "write", side_effect=lambda _: events.append("render")), \
+         mock.patch.object(namespace["render"], "write_payload", side_effect=lambda _: events.append("render")), \
          mock.patch.dict(command.__globals__, {
              "_read_policy_for_apply": lambda args: object(),
          }):
@@ -347,7 +347,7 @@ def test_manifest_is_written_after_noop_and_adopt_but_not_partial_failure():
              mock.patch.object(apply, "build_plan", return_value=plan), \
              mock.patch.object(apply, "_adopt_unlocked", return_value={}), \
              mock.patch.object(apply, "_execute_unlocked", return_value=result or apply.Result()), \
-             mock.patch.object(namespace["render"], "write", side_effect=lambda _: writes.append("write")), \
+             mock.patch.object(namespace["render"], "write_payload", side_effect=lambda _: writes.append("write")), \
              mock.patch.dict(inner.__globals__, {
                  "_read_policy_for_apply": lambda args: object(),
              }):
@@ -486,7 +486,7 @@ def test_cli_noop_refreshes_existing_entry_source_without_launchctl():
                  mock.patch.object(validate, "has_fatal", return_value=False), \
                  mock.patch.object(apply, "build_plan", return_value=plan), \
                  mock.patch.object(apply, "_launchctl", side_effect=lambda *a: calls.append(a)), \
-                 mock.patch.object(namespace["render"], "write", side_effect=lambda _: renders.append(1)), \
+                 mock.patch.object(namespace["render"], "write_payload", side_effect=lambda _: renders.append(1)), \
                  mock.patch.dict(inner.__globals__, {
                      "_read_policy_for_apply": lambda args: object(),
                  }):
@@ -526,7 +526,7 @@ def test_cli_noop_inventory_refresh_failure_is_reported_and_skips_manifest():
              mock.patch.object(validate, "has_fatal", return_value=False), \
              mock.patch.object(apply, "build_plan", return_value=plan), \
              mock.patch.object(inventory, "write", side_effect=fail_refresh), \
-             mock.patch.object(namespace["render"], "write", side_effect=lambda _: renders.append(1)), \
+             mock.patch.object(namespace["render"], "write_payload", side_effect=lambda _: renders.append(1)), \
              mock.patch.dict(inner.__globals__, {
                  "_read_policy_for_apply": lambda args: object(),
              }):

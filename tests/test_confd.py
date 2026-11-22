@@ -549,6 +549,40 @@ def test_cli_rejects_merge_error_without_traceback():
     assert len(result.stderr.splitlines()) == 1
 
 
+def test_missing_fragment_directory_is_not_an_empty_configuration():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = _root(tmp)
+        assert confd.load(root).services == ()
+        (root / "conf.d").rmdir()
+        try:
+            confd.load(root)
+        except confd.FragmentUnreadable:
+            return
+        raise AssertionError("missing conf.d accepted")
+
+
+def test_invalid_control_fields_in_fragment_and_dropin_are_fatal():
+    for field, raw in (("port", "true"), ("port", "70000"), ("managed", '"false"'), ("exec", "[]")):
+        for dropin in (True, False):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = _root(tmp)
+                source = root / "conf.d" / "30-demo.toml"
+                lines = _fragment("demo").splitlines()
+                if dropin:
+                    directory = source.parent / "demo.d"
+                    directory.mkdir()
+                    (directory / "70-local.toml").write_text(f"schema=1\n{field}={raw}")
+                else:
+                    lines = [line for line in lines if not line.startswith(f"{field} =")]
+                    lines.append(f"{field}={raw}")
+                source.write_text("\n".join(lines))
+                try:
+                    confd.load(root)
+                except model.MergeError:
+                    continue
+                raise AssertionError((field, raw, dropin))
+
+
 if __name__ == "__main__":
     failures = 0
     for name, fn in sorted(globals().items()):

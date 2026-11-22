@@ -16,7 +16,7 @@ import subprocess
 import tempfile
 import time
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from macosctl import collect
@@ -29,7 +29,7 @@ from macosctl.model import MergedModel
 
 DAEMON_DIR = Path("/Library/LaunchDaemons")
 APPLY_LOCK = Path("/var/db/macosctl/apply.lock")
-LOG_ROTATE_LABEL = "com.korellas.log-rotate"
+LOG_ROTATE_LABEL = plistgen.LOG_ROTATE_LABEL
 BOOTOUT_TIMEOUT_SECONDS = 30
 # 등록 직후 launchd가 PID를 붙이기까지의 상한. 포트 readiness가 아니라 **PID**만
 # 기다린다 — 장기 준비는 `macosctl start/restart --wait`의 몫이다.
@@ -43,6 +43,7 @@ class Unit:
     name: str
     body: bytes
     source: str | None = None
+    installed_sha256: str | None = None
 
 
 @dataclass(frozen=True)
@@ -88,7 +89,8 @@ def select_services(
         raise ServiceSelectionError(
             f"선언되지 않은 서비스: {', '.join(unknown)}"
         )
-    unmanaged = tuple(name for name in requested if not by_name[name].managed)
+    unmanaged = tuple(name for name in requested if not by_name[name].managed
+        and getattr(by_name[name], "lifecycle", "active") != "masked")
     if unmanaged:
         raise ServiceSelectionError(
             f"managed가 아닌 서비스는 apply할 수 없다: {', '.join(unmanaged)}"
@@ -168,14 +170,14 @@ def build_plan(
         if not target.exists():
             create.append(unit)
         elif (
-            plistgen.same_as_installed(unit.body, target)
+            (installed := plistgen.matching_installed_bytes(unit.body, target)) is not None
             and (
                 known_inventory is None
                 or unit.label not in known_inventory
                 or known_inventory[unit.label].lifecycle == "active"
             )
         ):
-            unchanged.append(unit)
+            unchanged.append(replace(unit, installed_sha256=hashlib.sha256(installed).hexdigest()))
         else:
             changed.append(unit)
 
@@ -289,7 +291,11 @@ def _job_pid(label: str) -> int | None:
     result = _launchctl("print", f"system/{label}")
     if result.returncode != 0:
         return None
-    for line in (result.stdout or "").splitlines():
+    return _parse_job_pid(result.stdout or "")
+
+
+def _parse_job_pid(output: str) -> int | None:
+    for line in output.splitlines():
         stripped = line.strip()
         if stripped.startswith("pid = "):
             value = stripped[len("pid = "):].strip()
@@ -451,7 +457,7 @@ def _execute_unlocked(
     # 진행하면 apply가 정책을 모른 채 정책을 바꿔 버린다 — 그 상태는 나중에
     # 되돌릴 근거조차 남지 않는다. 위 inventory.read는 읽기 전용이므로 이 순서에서도
     # "첫 변경 전"이라는 성질은 그대로다.
-    boot_uuid, desired = _preflight(plan, state_path, known_inventory)
+    boot_uuid = _preflight(plan, state_path, known_inventory)
 
     # 멤버십 기준은 "plist가 설치되어 있음"이다 (bootstrap 성공 여부와 무관).
     members = _refresh_unchanged_inventory_unlocked(
@@ -460,12 +466,6 @@ def _execute_unlocked(
 
     def persist() -> None:
         inventory.write(inventory_path, members)
-
-    def _read_desired() -> state.State:
-        try:
-            return state.read(state_path, boot_uuid=boot_uuid)
-        except state.StateCorrupt as exc:
-            raise ApplyRefused(f"state를 읽을 수 없다: {exc}") from exc
 
     # 락은 **서비스 단위**로 잡았다 놓는다. execute 전체를 감싸면 서비스당 최대
     # BOOTOUT_TIMEOUT_SECONDS의 대기 동안 macosctl-helper이 블록돼 `macosctl stop`이 분 단위로
@@ -478,12 +478,13 @@ def _execute_unlocked(
                 # 항상 False로 읽혀 살아 있던 서비스를 되살리지 않는다.
                 # 각 서비스 직전에 다시 읽는다: 시작 시점의 스냅샷을 들고 있으면 그
                 # 사이 macosctl-helper이 남긴 의도를 덮어쓴다 (2R Codex #2).
-                observation = _observe(unit.label, boot_uuid, _read_desired())
+                desired = state.read(state_path, boot_uuid=boot_uuid)
+                observation = _observe(unit.label, boot_uuid, desired)
                 if observation is None:
                     result.failed.append(
-                        (unit.name, "boot policy를 관측할 수 없다 — 이 서비스는 건드리지 않았다")
+                        (unit.name, "runtime/boot policy를 관측할 수 없다 — 이 서비스는 건드리지 않았다")
                     )
-                    log(f"  보류 {unit.name}: boot policy 관측 불가")
+                    log(f"  보류 {unit.name}: runtime/boot policy 관측 불가")
                     continue
 
                 # bootout이 안 끝났는데 plist를 갈면, 그 뒤에 보이는 PID가 새 등록의
@@ -524,11 +525,15 @@ def _execute_unlocked(
                         state.clear_stopped(
                             state_path, unit.label, boot_uuid=boot_uuid
                         )
-                    except (OSError, state.StateCorrupt) as exc:
+                    except OSError as exc:
                         result.failed.append(
                             (unit.name, f"stale 정지 의도 정리 실패 (서비스는 기동됨): {exc}")
                         )
                         log(f"  경고 {unit.name}: stale 정지 의도를 지우지 못했다 — {exc}")
+        except state.StateCorrupt as exc:
+            result.failed.append((unit.name, str(exc)))
+            log(f"  중단 {unit.name}: {exc} — 이후 작업 생략")
+            return result
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
             result.failed.append((unit.name, str(exc)))
             log(f"  실패 {unit.name}: {exc}")
@@ -550,6 +555,7 @@ def _execute_unlocked(
                     log(f"  mask 보류 {label}: 현재 인벤토리 비멤버")
                     continue
                 target = daemon_dir / f"{label}.plist"
+                state.read(state_path, boot_uuid=boot_uuid)
                 previous = members[label]
                 needs_shutdown = (
                     previous.lifecycle != "masked" or target.exists()
@@ -572,6 +578,10 @@ def _execute_unlocked(
                 persist()
                 result.masked.append(label)
                 log(f"  정지(mask) {label}")
+        except state.StateCorrupt as exc:
+            result.failed.append((label, str(exc)))
+            log(f"  mask 중단 {label}: {exc} — 이후 작업 생략")
+            return result
         except (KeyError, OSError, ValueError) as exc:
             result.failed.append((label, str(exc)))
             log(f"  mask 실패 {label}: {exc}")
@@ -585,6 +595,8 @@ def _execute_unlocked(
                     )
                     log(f"  은퇴 보류 {label}: 현재 인벤토리 비멤버")
                     continue
+
+                state.read(state_path, boot_uuid=boot_uuid)
 
                 # 실제 boot policy를 **bootout 직전에** 다시 본다. preflight와 여기
                 # 사이에 관측이 끊길 수 있고, 그때 provenance로 대신하면 아무도
@@ -650,6 +662,10 @@ def _execute_unlocked(
                 persist()
                 result.retired.append(label)
                 log(f"  은퇴 {label}")
+        except state.StateCorrupt as exc:
+            result.failed.append((label, str(exc)))
+            log(f"  은퇴 중단 {label}: {exc} — 이후 작업 생략")
+            return result
         except OSError as exc:
             result.failed.append((label, str(exc)))
             log(f"  은퇴 실패 {label}: {exc}")
@@ -662,10 +678,10 @@ def _preflight(
     plan: Plan,
     state_path: Path,
     known_inventory: dict[str, inventory.Entry],
-) -> tuple[str | None, state.State]:
+) -> str | None:
     """건드릴 유닛이 있으면 boot session과 state를 **변경 전에** 확보한다."""
     try:
-        desired = state.read(state_path)
+        state.read(state_path)
     except state.StateCorrupt as exc:
         raise ApplyRefused(
             f"state가 손상돼 정지 의도를 판정할 수 없다 — 아무것도 바꾸지 않았다: {exc}"
@@ -681,7 +697,7 @@ def _preflight(
         label for label in plan.retire if label in known_inventory
     )
     if not labels:
-        return None, desired
+        return None
 
     boot_uuid = _boot_session_uuid()
     if boot_uuid is None:
@@ -698,7 +714,7 @@ def _preflight(
                 f"{label}의 boot policy를 관측할 수 없다 "
                 f"(launchctl print-disabled) — 아무것도 바꾸지 않았다"
             )
-    return boot_uuid, state.read(state_path, boot_uuid=boot_uuid)
+    return boot_uuid
 
 
 def _observe(
@@ -708,8 +724,11 @@ def _observe(
     boot_disabled = _disabled_override(label)
     if boot_disabled is None:
         return None
+    runtime = _launchctl("print", f"system/{label}")
+    if runtime.returncode not in (0, JOB_ABSENT_RC):
+        return None
     return Observation(
-        was_active=_job_pid(label) is not None,
+        was_active=runtime.returncode == 0 and _parse_job_pid(runtime.stdout or "") is not None,
         was_boot_disabled=boot_disabled,
         was_stopped_this_boot=desired.is_stopped_this_boot(label, boot_uuid),
     )
@@ -736,13 +755,18 @@ def _activate_unit(unit: Unit, target: Path, observation: Observation) -> None:
         # 아무것도 뜨지 않았으면 실패이고, rc가 0이 아니어도 새 PID가 관측되면
         # 후조건이 지배한다. 위에서 bootout 완료를 확인했으므로 여기서 보이는
         # PID는 반드시 이번 등록의 것이다.
-        pid = _wait_for_pid(unit.label)
+        if unit.label == LOG_ROTATE_LABEL:
+            active = _launchctl("print", f"system/{unit.label}").returncode == 0
+            postcondition = "주기 작업 등록"
+        else:
+            active = _wait_for_pid(unit.label) is not None
+            postcondition = "PID"
     finally:
         restore = _restore_boot_policy(unit.label, observation.was_boot_disabled)
 
-    if pid is None:
+    if not active:
         detail = (boot.stderr or boot.stdout or "").strip()
-        message = f"bootstrap 후 PID를 확인할 수 없다: {detail}".rstrip(": ")
+        message = f"bootstrap 후 {postcondition} 확인 실패: {detail}".rstrip(": ")
         raise RuntimeError(f"{message}; {restore}" if restore else message)
     if restore:
         raise RuntimeError(restore)
@@ -775,9 +799,8 @@ def _refresh_unchanged_inventory_unlocked(
             or members[unit.label].lifecycle != "active"
         ):
             continue
-        current = inventory.Entry(
-            hashlib.sha256(unit.body).hexdigest(), unit.source, "active"
-        )
+        digest = unit.installed_sha256 or members[unit.label].sha256
+        current = inventory.Entry(digest, unit.source, "active")
         if members[unit.label] != current:
             members[unit.label] = current
             changed = True
@@ -824,7 +847,6 @@ def _adopt_unlocked(
         label: entry
         for label, entry in known_inventory.items()
         if (entry.lifecycle == "masked" or label in plan.mask)
-        and label not in plan.retire
         and label not in unit_sources
     }
     # A currently-installed service that is about to be masked must be adopted

@@ -100,6 +100,27 @@ def test_collect_live_scopes_stop_intent_to_the_current_boot_session():
     )
 
 
+def test_failed_job_observation_does_not_recommend_starting_the_service():
+    from subprocess import CompletedProcess
+    from unittest.mock import patch
+
+    service = manifest.load(FIXTURE / "services.toml")[0]
+    def run(argv, **kwargs):
+        if argv[1] == "print":
+            rc = 64 if argv[-1].endswith(service.label) else 113
+        elif argv[0].endswith("/lsof"):
+            rc = 1  # no matches, empty stdout and stderr
+        else:
+            rc = 0
+        return CompletedProcess(argv, rc, "", "")
+    with (patch.object(collect.subprocess, "run", side_effect=run),
+          patch.object(collect, "_operator_intent", return_value={})):
+        observed = collect.collect_live((service.label, "other"), (service.port,))
+    assert set(observed.errors) == {f"job/{service.label}"}
+    findings = doctor.diagnose((service,), observed)
+    assert [f.code for f in findings] == ["observation-unavailable"]
+
+
 if __name__ == "__main__":
     failures = 0
     for name, fn in sorted(globals().items()):

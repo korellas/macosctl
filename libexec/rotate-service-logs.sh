@@ -41,7 +41,8 @@ if ! PARSED_DEFAULTS="$(python3 - "$CONFIG" <<'PY'
 import sys, tomllib
 with open(sys.argv[1], 'rb') as f:
     d = tomllib.load(f).get('defaults', {})
-print(d.get('log_dir', ''), d.get('log_max_mb', 20), d.get('log_keep', 5))
+print(d.get('log_dir', '/tmp'))
+print(int(d.get('log_max_mb', 20)), int(d.get('log_keep', 5)))
 PY
 )"; then
   err "macosctl config 파싱 실패: $CONFIG"
@@ -52,7 +53,8 @@ PY
   exit 1
 fi
 
-read -r LOG_DIR MAX_MB KEEP <<<"$PARSED_DEFAULTS"
+LOG_DIR="${PARSED_DEFAULTS%$'\n'*}"
+read -r MAX_MB KEEP <<<"${PARSED_DEFAULTS##*$'\n'}"
 [[ -n "$LOG_DIR" ]] || {
   err "macosctl config에 defaults.log_dir이 없다: $CONFIG"
   exit 1

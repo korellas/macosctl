@@ -51,7 +51,10 @@ sudo macosctl apply
 
 일부 서비스만 반영하려면 검증은 전체 설정에 대해 유지하면서 `--service`를
 반복한다. 예: `sudo macosctl apply --service web --service worker`. 선택하지 않은
-서비스와 전역 applied manifest는 변경하지 않는다.
+서비스와 전역 applied manifest는 변경하지 않는다. mask한 서비스도 이름으로 선택할 수 있다.
+
+설정 디렉터리나 해당 서비스의 드롭인을 열거할 수 없으면 적용을 중단한다.
+정상적으로 읽힌 빈 `conf.d`는 기존 서비스를 은퇴시키는 선언이므로 dry-run의 은퇴 목록을 확인한다.
 
 ### 4. 이후
 
@@ -117,6 +120,7 @@ LaunchDaemon 제어 권한은 별개다. 설치된 sudoers 규칙이 호출자�
 
 격리 계정이 머신 전역 로그 디렉터리에 접근할 수 없으면 서비스에 `log_dir`를
 선언할 수 있다. 해당 서비스의 표준 출력과 오류 로그만 그 디렉터리로 이동하며,
+`macosctl logs`도 서비스별 디렉터리를 따른다. 전역 로그 회전은 서비스별 경로까지 순회하지 않는다.
 생략한 서비스와 로그 회전 잡은 `[defaults].log_dir`를 계속 쓴다.
 
 `process_type`은 `Background` `Standard` `Adaptive` `Interactive` 중 하나 (launchd
@@ -199,7 +203,7 @@ sudo macosctl apply           # 여기서 은퇴한다
 ```
 
 은퇴는 bootout + `enable` 복원 + plist 제거 + 인벤토리에서 삭제까지다.
-**로그(`~/Library/Logs/services/*.log`)와 서비스 자신의 상태(가중치·DB·캐시)는
+**설정된 디렉터리의 로그와 서비스 자신의 상태(가중치·DB·캐시)는
 건드리지 않는다.**
 
 ---
@@ -214,7 +218,8 @@ macosctl doctor
 **실제**(리스너·프로세스 트리). 어긋나면 항목마다 이름이 붙어 나온다:
 `rogue`(선언에 없는데 포트 점유), `not installed`, `declared-but-disabled`,
 `orphan-dropin`, `masked-but-installed` 등. 드리프트가 없어도 오버라이드 현황은
-출력한다.
+출력한다. 수집 실패 시 실패한 조회를 알리고 그 결과에 의존하는 복구 지시를 생략한다.
+`status --json`은 스냅샷을 완성할 수 없으면 stderr로 원인을 출력하고 실패로 종료한다.
 
 ```bash
 macosctl status --json   # 실측 상태를 안정된 JSON으로 (Webtop용)
@@ -261,6 +266,8 @@ sudo ./install.sh --manifest /absolute/path/to/services.toml
 ```
 
 `policy.json → macosctl.toml → conf.d → macosctl-helper/sudoers → CLI 심링크` 순으로 간다.
+설치기는 root가 관리하는 Python 절대 경로와 격리 옵션을 설치본에 고정한다.
+기존 helper에 반영하려면 설치기를 다시 실행한다.
 policy를 macosctl-helper보다 먼저 쓰는 것이 중요하다 — 역순이면 그 사이 제어가 전부 막힌다.
 
 ## 쉘 자동완성 (zsh)

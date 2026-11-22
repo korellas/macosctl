@@ -29,7 +29,7 @@ def _run(config: Path | None):
 def test_reads_defaults_from_plist_supplied_config():
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
-        logs = root / "logs"
+        logs = root / "service logs"
         logs.mkdir()
         config = root / "macosctl.toml"
         config.write_text(

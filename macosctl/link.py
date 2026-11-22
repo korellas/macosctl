@@ -128,7 +128,10 @@ def _validate_candidate(path: Path, config_root: Path) -> None:
         if _NAME.fullmatch(service.name) is None:
             raise LinkError(f"조각의 서비스 이름 규약 오류: {path.name}")
         dropin_dir = root / "conf.d" / f"{service.name}.d"
-        for dropin_path in sorted(dropin_dir.glob("*.toml")):
+        dropins = confd._entries(dropin_dir) if os.path.lexists(dropin_dir) else ()
+        for dropin_path in dropins:
+            if not dropin_path.name.endswith(".toml"):
+                continue
             service = confd._dropin(
                 service,
                 confd._read(dropin_path),

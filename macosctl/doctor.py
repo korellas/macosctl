@@ -57,10 +57,15 @@ def diagnose(
 ) -> tuple[Finding, ...]:
     findings: list[Finding] = []
 
+    for source, error in state.errors.items():
+        findings.append(Finding("observation-unavailable", source, error, "관측 환경을 확인한 뒤 다시 조회할 것"))
+    runtime_unknown = state.errors.keys() & {"installed", "listeners", "processes", "intent", "boot-policy"}
     for svc in services:
-        findings.extend(_diagnose_service(svc, state))
+        if not runtime_unknown and f"job/{svc.label}" not in state.errors:
+            findings.extend(_diagnose_service(svc, state))
 
-    findings.extend(_diagnose_overrides(services, state))
+    if not state.errors.keys() & {"boot-policy", "intent"}:
+        findings.extend(_diagnose_overrides(services, state))
     return tuple(findings)
 
 

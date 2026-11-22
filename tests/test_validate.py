@@ -190,6 +190,17 @@ def test_validate_separates_fatal_from_warning():
     assert validate.has_fatal(problems) is True
     assert validate.has_fatal(()) is False
 
+def test_budget_uses_the_manifest_units_and_rejects_the_internal_job():
+    services = (
+        _service(mem_budget="2 GiB", env=(("MEMORY_BUDGET", "2048 MiB"),)),
+        _service(name="log-rotate", label="com.korellas.log-rotate", port=4001),
+    )
+    with (mock.patch.object(validate, "_boot_disabled_labels", return_value=frozenset()),
+          mock.patch.object(validate, "_physical_memory_gb", return_value=1)):
+        problems = validate.check(services, manifest.load_defaults(MANIFEST))
+    assert {p.code for p in problems} == {"memory-overcommit", "reserved-log-rotate"}
+
+
 if __name__ == "__main__":
     failures = 0
     for name, fn in sorted(globals().items()):

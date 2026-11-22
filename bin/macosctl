@@ -38,10 +38,9 @@ from macosctl import link as config_link  # noqa: E402
 from macosctl import manifest  # noqa: E402
 from macosctl import model  # noqa: E402
 from macosctl import policy  # noqa: E402
+from macosctl.plist import service_log_dir  # noqa: E402
 from macosctl import render  # noqa: E402
 from macosctl import status as status_view  # noqa: E402
-
-LOG_DIR = Path.home() / "Library" / "Logs" / "services"
 
 # --wait의 기본 상한. 기본 start/restart는 새 PID까지만 기다리고, 장기 포트
 # readiness(모델 가중치 로딩 등)는 --wait을 명시했을 때만 기다린다.
@@ -178,7 +177,14 @@ def _wait_timeout(raw: str) -> int:
 
 def cmd_status(args) -> int:
     services = confd.load(args.config_root).services
-    rows = status_view.build_rows(services, _state(services))
+    observed = _state(services)
+    if observed.errors:
+        for source, error in observed.errors.items():
+            print(f"관측 불가 {source}: {error}", file=sys.stderr)
+        if args.json or any(not key.startswith("job/") for key in observed.errors):
+            return 1
+        services = tuple(s for s in services if f"job/{s.label}" not in observed.errors)
+    rows = status_view.build_rows(services, observed)
     if getattr(args, "json", False):
         sys.stdout.write(status_view.render_json(rows))
         return 0
@@ -187,7 +193,7 @@ def cmd_status(args) -> int:
     )
     color = sys.stdout.isatty() and not getattr(args, "no_color", False)
     sys.stdout.write(status_view.render_text(rows, width=width, color=color))
-    return 0
+    return int(bool(observed.errors))
 
 
 def cmd_doctor(args) -> int:
@@ -272,14 +278,16 @@ def _print_override_summary(merged) -> None:
 
 
 def cmd_logs(args) -> int:
-    services = {s.name: s for s in confd.load(args.config_root).services}
+    merged = confd.load(args.config_root)
+    services = {s.name: s for s in merged.services}
     svc = services.get(args.name)
     if not svc:
         print(f"그런 서비스가 없다: {args.name}", file=sys.stderr)
         print(f"가능한 이름: {', '.join(sorted(services))}", file=sys.stderr)
         return 2
 
-    paths = [LOG_DIR / f"{svc.name}.{kind}.log" for kind in ("err", "out")]
+    log_dir = Path(service_log_dir(svc, merged.defaults))
+    paths = [log_dir / f"{svc.name}.{kind}.log" for kind in ("err", "out")]
     existing = [p for p in paths if p.exists()]
     if not existing:
         print(f"로그 파일이 없다: {', '.join(str(p) for p in paths)}", file=sys.stderr)
@@ -309,12 +317,13 @@ def _safe_config_error_location(exc: Exception, config_root: Path) -> Path:
         )
     except OSError:
         return root
+    directory = root / "conf.d"
     return next(
         (
             candidate for candidate in candidates
             if str(candidate) in detail or candidate.name in detail
         ),
-        root,
+        directory if str(directory) in detail else root,
     )
 
 
@@ -324,9 +333,10 @@ def _report_config_command_error(
     config_root: Path,
 ) -> int:
     location = _safe_config_error_location(exc, config_root)
+    field = f" ({exc.field})" if isinstance(exc, model.MergeError) and exc.field else ""
     print(
         f"{RED}{command} 설정 검증 오류 ({type(exc).__name__}){RESET} — "
-        f"{location}의 설정 경로와 필드 타입을 확인할 것",
+        f"{location}{field}의 설정 경로와 필드 타입을 확인할 것",
         file=sys.stderr,
     )
     return 2
@@ -521,6 +531,12 @@ def _cmd_apply_body(args, apply) -> int:
         print(f"\n{RED}검증 실패 — 아무것도 바꾸지 않았다.{RESET}")
         return 2
 
+    try:
+        manifest_payload = render.manifest_json(merged).encode("utf-8")
+    except (TypeError, ValueError) as exc:
+        print(f"manifest 검증 실패: {exc}", file=sys.stderr)
+        return 2
+
     inv_path = Path(args.inventory) if args.inventory else inventory.DEFAULT_PATH
     if not args.dry_run and os.geteuid() != 0:
         print(f"\n{RED}root가 필요하다{RESET} — LaunchDaemon은 /Library/LaunchDaemons에 "
@@ -551,10 +567,14 @@ def _cmd_apply_body(args, apply) -> int:
         return 2
 
     selected_names = tuple(dict.fromkeys(getattr(args, "service", None) or ()))
-    plan = apply.build_plan(
-        merged, defaults, REPO, known_inventory=known,
-        config_root=Path(args.config_root),
-    )
+    try:
+        plan = apply.build_plan(
+            merged, defaults, REPO, known_inventory=known,
+            config_root=Path(args.config_root),
+        )
+    except OSError as exc:
+        print(f"설치 상태 조회 실패: {exc}", file=sys.stderr)
+        return 1
     if selected_names:
         try:
             plan = apply.select_services(plan, services, selected_names)
@@ -595,7 +615,7 @@ def _cmd_apply_body(args, apply) -> int:
         except OSError as exc:
             print(f"{RED}승계 인벤토리 기록 실패{RESET}: {exc}", file=sys.stderr)
             return 1
-        if not _write_applied_manifest(merged):
+        if not _write_applied_manifest(manifest_payload):
             return 1
         print(f"\n{GREEN}승계 완료{RESET} — 인벤토리에 {len(members)}개 기록 ({inv_path})")
         return 0
@@ -607,7 +627,7 @@ def _cmd_apply_body(args, apply) -> int:
             except OSError as exc:
                 print(f"{RED}인벤토리 메타데이터 갱신 실패{RESET}: {exc}", file=sys.stderr)
                 return 1
-        if not selected_names and not _write_applied_manifest(merged):
+        if not selected_names and not _write_applied_manifest(manifest_payload):
             return 1
         print(f"\n{GREEN}변경 없음{RESET} — 재기동 0건.")
         return 0
@@ -634,15 +654,15 @@ def _cmd_apply_body(args, apply) -> int:
     if (
         result.exit_code() == 0
         and not selected_names
-        and not _write_applied_manifest(merged)
+        and not _write_applied_manifest(manifest_payload)
     ):
         return 1
     return result.exit_code()
 
 
-def _write_applied_manifest(merged) -> bool:
+def _write_applied_manifest(manifest_payload) -> bool:
     try:
-        render.write(merged)
+        render.write_payload(manifest_payload)
     except (OSError, TypeError, ValueError) as exc:
         print(f"{RED}manifest.json 기록 실패{RESET}: {exc}", file=sys.stderr)
         return False

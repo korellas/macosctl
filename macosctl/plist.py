@@ -19,6 +19,8 @@ from pathlib import Path
 
 from macosctl.manifest import Defaults, Service
 
+LOG_ROTATE_LABEL = "com.korellas.log-rotate"
+
 
 def _canonical(payload: dict) -> bytes:
     """설치본과 바이트가 같도록 직렬화한다.
@@ -34,12 +36,16 @@ def _canonical(payload: dict) -> bytes:
     return plistlib.dumps(payload).rstrip(b"\n")
 
 
+def service_log_dir(svc: Service, defaults: Defaults) -> str:
+    return getattr(svc, "log_dir", None) or defaults.log_dir
+
+
 def build(svc: Service, defaults: Defaults) -> bytes:
     """서비스 하나의 plist 바이트. 키 구성은 install-services.sh와 동일하다."""
     service_user = getattr(svc, "user", None)
     if service_user is None:
         service_user = defaults.user
-    log_dir = getattr(svc, "log_dir", None) or defaults.log_dir
+    log_dir = service_log_dir(svc, defaults)
     payload = {
         "Label": svc.label,
         "ProgramArguments": list(svc.exec_argv),
@@ -70,7 +76,7 @@ def build_log_rotate(defaults: Defaults, repo: Path, config_file: Path) -> bytes
     desired set에는 포함된다 (D4). 접두사만 보고 은퇴시키면 이걸 죽인다.
     """
     payload = {
-        "Label": "com.korellas.log-rotate",
+        "Label": LOG_ROTATE_LABEL,
         "ProgramArguments": [f"{repo}/libexec/rotate-service-logs.sh"],
         "RunAtLoad": True,
         "StartInterval": defaults.log_rotate_interval_seconds,
@@ -102,16 +108,23 @@ def _normalized(data: bytes) -> bytes | None:
         return None
 
 
-def same_as_installed(generated: bytes, target: Path) -> bool:
-    """생성 결과가 설치본과 같은가. 정규화 후 비교한다 (2R M-4)."""
+def matching_installed_bytes(generated: bytes, target: Path) -> bytes | None:
+    """Return the exact installed bytes when the plist contents match."""
     try:
         installed = target.read_bytes()
+    except FileNotFoundError:
+        return None
+    if generated == installed:
+        return installed
+    a, b = _normalized(generated), _normalized(installed)
+    return installed if a is not None and a == b else None
+
+
+def same_as_installed(generated: bytes, target: Path) -> bool:
+    try:
+        return matching_installed_bytes(generated, target) is not None
     except OSError:
         return False
-    if generated == installed:
-        return True
-    a, b = _normalized(generated), _normalized(installed)
-    return a is not None and a == b
 
 
 def lint(data: bytes) -> str | None:

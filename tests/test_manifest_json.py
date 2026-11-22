@@ -341,36 +341,36 @@ def test_cli_warnings_go_to_stderr_without_polluting_json():
     assert "orphan" in result.stderr and "ghost" in result.stderr
 
 
-def test_cli_other_error_has_exit_1_and_no_stdout():
+def test_cli_invalid_budget_has_exit_2_and_no_stdout():
     with tempfile.TemporaryDirectory() as tmp:
         root = _config_root(tmp, service_extra='mem_budget = "nonsense"\n')
         result = _run_manifest(root)
 
-    assert result.returncode == 1
+    assert result.returncode == 2
     assert result.stdout == ""
     assert "mem_budget" in result.stderr
     assert "Traceback" not in result.stderr
 
 
-def test_cli_wrong_toml_field_type_has_exit_1_and_no_stdout():
+def test_cli_wrong_toml_field_type_has_exit_2_and_no_stdout():
     with tempfile.TemporaryDirectory() as tmp:
         root = _config_root(tmp, service_extra="working_directory = true\n")
         result = _run_manifest(root)
 
-    assert result.returncode == 1
+    assert result.returncode == 2
     assert result.stdout == ""
     assert "working_directory" in result.stderr
     assert "Traceback" not in result.stderr
 
 
-def test_cli_malformed_user_collections_are_clean_exit_1_errors():
+def test_cli_malformed_user_collections_report_errors_without_stdout():
     cases = (
-        (None, None, 'mem_budget = 10\n'),
-        ('depends_on = []', 'depends_on = 42', ''),
-        ('exec = ["/bin/echo", "secret"]', 'exec = 42', ''),
-        (None, None, 'env = 42\n'),
+        (None, None, 'mem_budget = 10\n', 2),
+        ('depends_on = []', 'depends_on = 42', '', 1),
+        ('exec = ["/bin/echo", "secret"]', 'exec = 42', '', 2),
+        (None, None, 'env = 42\n', 1),
     )
-    for old, new, extra in cases:
+    for old, new, extra, expected_code in cases:
         with tempfile.TemporaryDirectory() as tmp:
             root = _config_root(tmp, service_extra=extra)
             if old is not None:
@@ -378,10 +378,35 @@ def test_cli_malformed_user_collections_are_clean_exit_1_errors():
                 fragment.write_text(fragment.read_text().replace(old, new))
             result = _run_manifest(root)
 
-        assert result.returncode == 1, (old, extra, result.stderr)
+        assert result.returncode == expected_code, (old, extra, result.stderr)
         assert result.stdout == "", (old, extra, result.stdout)
         assert result.stderr.strip(), (old, extra)
         assert "Traceback" not in result.stderr, (old, extra, result.stderr)
+
+
+def test_invalid_budget_fails_apply_dry_run_before_planning():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = _config_root(tmp, service_extra='mem_budget="broken"\n')
+        result = subprocess.run(
+            [sys.executable, str(REPO / "bin/macosctl"), "--config-root", str(root),
+             "apply", "--dry-run", "--inventory", str(root / "inventory")],
+            capture_output=True, text=True,
+        )
+    assert result.returncode == 2 and "bad-budget" in result.stdout
+    assert "생성 " not in result.stdout and "Traceback" not in result.stderr
+
+
+def test_logs_uses_effective_service_log_directory():
+    with tempfile.TemporaryDirectory() as tmp:
+        logs = Path(tmp) / "service logs"
+        logs.mkdir()
+        (logs / "demo.out.log").write_text("from configured log dir\n")
+        root = _config_root(tmp, service_extra=f"log_dir={json.dumps(str(logs))}\n")
+        result = subprocess.run(
+            [sys.executable, str(REPO / "bin/macosctl"), "--config-root", str(root), "logs", "demo"],
+            capture_output=True, text=True,
+        )
+    assert result.returncode == 0 and "from configured log dir" in result.stdout
 
 
 if __name__ == "__main__":

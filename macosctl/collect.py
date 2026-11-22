@@ -39,6 +39,7 @@ class SystemState:
     # macosctl의 **의도** 두 축. 실제 사실(job/PID/포트/오버라이드)과 섞지 않는다.
     stopped_this_boot: frozenset[str] = frozenset()
     disabled_by_macosctl: frozenset[str] = frozenset()
+    errors: dict[str, str] = field(default_factory=dict)
 
     def listeners_on(self, port: int) -> tuple[Listener, ...]:
         return tuple(l for l in self.listeners if l.port == port)
@@ -159,60 +160,76 @@ def parse_disabled_overrides(text: str) -> dict[str, bool]:
 DAEMON_DIR = Path("/Library/LaunchDaemons")
 
 
-def _run(argv: list[str]) -> str:
-    try:
-        return subprocess.run(
-            argv, capture_output=True, text=True, timeout=20, check=False
-        ).stdout
-    except (OSError, subprocess.SubprocessError):
+def collect_live(labels: tuple[str, ...], ports: tuple[int, ...]) -> SystemState:
+    """Collect a snapshot and retain the source of any observation failure."""
+    errors: dict[str, str] = {}
+
+    def query(key: str, argv: list[str], *, absent_rc: int | None = None) -> str:
+        try:
+            result = subprocess.run(
+                argv, capture_output=True, text=True, timeout=20, check=False
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            errors[key] = str(exc)
+            return ""
+        if result.returncode == 0:
+            return result.stdout
+        if result.returncode == absent_rc:
+            if argv[0] != "/usr/sbin/lsof" or not (result.stdout or result.stderr).strip():
+                return ""
+        errors[key] = f"{Path(argv[0]).name} exit {result.returncode}"
         return ""
 
-
-def collect_live(labels: tuple[str, ...], ports: tuple[int, ...]) -> SystemState:
-    """라이브 시스템에서 doctor 입력을 모은다. 파서는 픽스처 경로와 공유한다."""
-    installed = frozenset(
-        p.name[: -len(".plist")] for p in DAEMON_DIR.glob("*.plist")
-    )
+    try:
+        installed = frozenset(p.stem for p in DAEMON_DIR.iterdir() if p.suffix == ".plist")
+    except OSError as exc:
+        errors["installed"] = str(exc)
+        installed = frozenset()
 
     job_blocks = []
     for label in labels:
         job_blocks.append(f"## {label}")
-        out = _run(["/bin/launchctl", "print", f"system/{label}"])
+        out = query(f"job/{label}", ["/bin/launchctl", "print", f"system/{label}"], absent_rc=113)
         job_blocks.append(out if out.strip() else "(not loaded)")
 
-    lsof_argv = ["/usr/sbin/lsof", "-nP", "-sTCP:LISTEN"]
-    for port in ports:
-        lsof_argv += ["-iTCP:%d" % port]
+    listeners = ()
+    if ports:
+        # Multiple -i selectors can produce exit 1 when only some ports match.
+        output = query("listeners", ["/usr/sbin/lsof", "-nP", "-iTCP", "-sTCP:LISTEN"], absent_rc=1)
+        wanted = set(ports)
+        listeners = tuple(item for item in parse_listeners(output) if item.port in wanted)
 
     return SystemState(
         installed_labels=installed,
         jobs=parse_jobs("\n".join(job_blocks)),
-        listeners=parse_listeners(_run(lsof_argv)),
-        ppids=parse_ppids(_run(["/bin/ps", "-Ao", "pid,ppid,command"])),
+        listeners=listeners,
+        ppids=parse_ppids(query("processes", ["/bin/ps", "-Ao", "pid,ppid,command"])),
         disabled_overrides=parse_disabled_overrides(
-            _run(["/bin/launchctl", "print-disabled", "system"])
+            query("boot-policy", ["/bin/launchctl", "print-disabled", "system"])
         ),
-        **_operator_intent(),
+        **_operator_intent(errors),
+        errors=errors,
     )
 
 
-def _operator_intent() -> dict[str, frozenset[str]]:
+def _operator_intent(errors: dict[str, str]) -> dict[str, frozenset[str]]:
     """macosctl이 남긴 의도를 읽는다 — 실제 사실이 아니라 의도다.
 
     정지 의도는 **현재 boot session에 귀속된 것만** 스냅샷에 넣는다. 다른 부팅에서
     남은 마크를 그대로 들이면 doctor가 이미 만료된 의도를 근거로 "운영자가
     정지시켰다"고 말한다 — 재부팅이 RunAtLoad로 되살린 서비스에 대고.
 
-    state 파일은 0644라 일반 유저도 읽는다. 읽지 못하거나 손상됐으면 빈 것으로
-    둔다 — 관측 경로가 의도 파일 때문에 통째로 죽으면 안 된다. 손상 자체는
-    macosctl-helper과 apply가 각자 자기 자리에서 fail-closed로 다룬다.
+    의도를 읽지 못하면 errors에 남겨 doctor가 출처를 추측하지 않게 한다.
     """
     from macosctl import state
 
     try:
         boot_uuid = state.boot_session_uuid()
         desired = state.read(boot_uuid=boot_uuid)
-    except Exception:  # noqa: BLE001 — 관측은 어떤 이유로도 멎지 않는다
+        if desired.stopped and not boot_uuid:
+            errors["intent"] = "현재 boot session을 확인할 수 없다"
+    except state.StateCorrupt as exc:
+        errors["intent"] = str(exc)
         return {
             "stopped_this_boot": frozenset(),
             "disabled_by_macosctl": frozenset(),

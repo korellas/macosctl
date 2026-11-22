@@ -1419,6 +1419,82 @@ def test_stale_stop_intent_survives_a_failed_pid_postcondition():
         assert json.loads(state_path.read_text())["stopped"] == {LABEL: BOOT_UUID}
 
 
+def test_format_only_noop_preserves_helper_authorization():
+    from macosctl import apply
+    import hashlib
+
+    defaults = manifest.load_defaults(MANIFEST)
+    merged = _merged((_demo_service(),), defaults)
+    helper = runpy.run_path(str(REPO / "sbin" / "macosctl-helper"))
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        installed = plistgen.build(merged.services[0], defaults) + b"\n"
+        (root / f"{LABEL}.plist").write_bytes(installed)
+        entries = {LABEL: inventory.Entry(hashlib.sha256(installed).hexdigest(), None, "active")}
+        inv = root / "inventory"
+        inventory.write(inv, entries)
+        plan = apply.build_plan(merged, defaults, REPO, entries, root, config_root=root)
+        assert [unit.label for unit in plan.unchanged] == [LABEL]
+        apply._refresh_unchanged_inventory_unlocked(plan, inv, entries)
+        assert helper["authorize"](LABEL, root, inv) is None
+
+
+def test_unobservable_runtime_prevents_bootout_of_active_disabled_job():
+    inner = ApplyFakeLaunchd(loaded=True, pid=100, disabled=True)
+    def fail_first_print(*args):
+        if args[0] == "print" and "print" not in inner.verbs():
+            inner.calls.append(args)
+            return subprocess.CompletedProcess(args, 64, "", "unavailable")
+        return inner(*args)
+    with tempfile.TemporaryDirectory() as tmp:
+        result, _, _, _ = _run_apply(fail_first_print, Path(tmp))
+    assert result.failed and inner.pid == 100
+    assert "bootout" not in inner.verbs()
+
+
+def test_state_unreadable_after_first_service_stops_the_batch():
+    from unittest.mock import patch
+    from macosctl import apply, state
+
+    defaults = manifest.load_defaults(MANIFEST)
+    units = []
+    for name in ("one", "two", "three"):
+        svc = _service(name=name, label=f"com.korellas.{name}")
+        units.append(apply.Unit(svc.label, name, plistgen.build(svc, defaults)))
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        inv = root / "inventory"
+        def read_state(*args, **kwargs):
+            if inv.exists():
+                raise state.StateCorrupt("state unavailable")
+            return state.EMPTY
+        with (patch.object(apply, "_boot_session_uuid", return_value=BOOT_UUID),
+              patch.object(apply, "_launchctl", side_effect=ApplyFakeLaunchd()),
+              patch.object(state, "read", side_effect=read_state)):
+            result = apply.execute(apply.Plan(create=tuple(units)), inv, root, root / "state",
+                                   lock_path=root / "lock", apply_lock_path=root / "apply.lock")
+        assert result.installed == ["one"] and result.failed == [("two", "state unavailable")]
+        assert set(inventory.read(inv)) == {"com.korellas.one"}
+        assert not (root / "com.korellas.three.plist").exists()
+
+
+def test_completed_periodic_job_requires_successful_registration():
+    from unittest.mock import patch
+    from macosctl import apply
+
+    unit = apply.Unit(apply.LOG_ROTATE_LABEL, "log-rotate", b"")
+    for print_rc in (0, 64, 113):
+        def launchctl(*args):
+            return subprocess.CompletedProcess(args, print_rc if args[0] == "print" else 0, "", "")
+        with patch.object(apply, "_launchctl", side_effect=launchctl):
+            try:
+                apply._activate_unit(unit, Path("timer.plist"), apply.Observation(False, False, False))
+            except RuntimeError:
+                assert print_rc != 0
+            else:
+                assert print_rc == 0
+
+
 if __name__ == "__main__":
     failures = 0
     for name, fn in sorted(globals().items()):

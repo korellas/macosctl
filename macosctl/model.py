@@ -36,9 +36,10 @@ def parse_orphan_dropin_warning(warning: str) -> tuple[str, str] | None:
 
 
 class MergeError(Exception):
-    def __init__(self, detail: str):
+    def __init__(self, detail: str, *, field: str | None = None):
         super().__init__(detail)
         self.detail = detail
+        self.field = field
 
 
 @dataclass(frozen=True)

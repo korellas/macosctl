@@ -113,6 +113,30 @@ def _reject_fields(raw: dict, allowed: set[str], path: Path) -> None:
         )
 
 
+def _check_service_fields(values: dict, path: Path) -> None:
+    if "port" in values:
+        port = values["port"]
+        if type(port) is not int or not 1 <= port <= 65535:
+            raise model.MergeError(f"port는 1~65535 범위 정수여야 한다 ({path.name})", field="port")
+    if "managed" in values and type(values["managed"]) is not bool:
+        raise model.MergeError(f"managed는 boolean이어야 한다 ({path.name})", field="managed")
+    if "exec" in values:
+        argv = values["exec"]
+        if (not isinstance(argv, list) or not argv
+                or not all(isinstance(arg, str) for arg in argv) or not argv[0]):
+            raise model.MergeError(f"exec에는 실행 파일과 문자열 인자가 필요하다 ({path.name})", field="exec")
+    for key in ("log_dir", "working_directory"):
+        if key in values and not isinstance(values[key], str):
+            raise model.MergeError(f"{key}는 문자열이어야 한다 ({path.name})", field=key)
+
+
+def _entries(directory: Path) -> list[Path]:
+    try:
+        return sorted(directory.iterdir())
+    except OSError as exc:
+        raise FragmentUnreadable(f"설정 디렉터리를 읽을 수 없다: {directory}") from exc
+
+
 def _service(
     entry: dict,
     defaults: Defaults,
@@ -121,6 +145,7 @@ def _service(
     defaults_location: str | None = None,
 ) -> model.MergedService:
     _reject_fields(entry, _SERVICE_FIELDS, Path(source))
+    _check_service_fields(entry, Path(source))
     missing = [key for key in ("name", "label", "port", "exec") if key not in entry]
     if missing:
         raise model.MergeError(f"필수 필드가 없다 ({source}): {missing}")
@@ -137,9 +162,9 @@ def _service(
     fields = {
         "name": entry["name"],
         "label": entry["label"],
-        "port": int(entry["port"]),
+        "port": entry["port"],
         "group": entry.get("group", "?"),
-        "managed": bool(entry.get("managed", True)),
+        "managed": entry.get("managed", True),
         "exec_argv": tuple(entry["exec"]),
         "depends_on": tuple(entry.get("depends_on", ())),
         "mem_budget": entry.get("mem_budget"),
@@ -193,6 +218,7 @@ def _dropin(
     _check_schema(raw, path)
     _reject_policy_user(raw, path, "dropin")
     _reject_fields(raw, _DROPIN_FIELDS, path)
+    _check_service_fields(raw, path)
     immutable = [field for field in ("name", "label") if field in raw]
     if immutable:
         raise model.MergeError(
@@ -291,7 +317,10 @@ def load(config_root: Path = CONFIG_ROOT) -> model.MergedModel:
     defaults = _defaults(_read(defaults_path), defaults_path)
     services: list[model.MergedService] = []
     origins: dict[str, str] = {}
-    for path in sorted((config_root / "conf.d").glob("*.toml")):
+    entries = _entries(config_root / "conf.d")
+    for path in entries:
+        if not path.name.endswith(".toml"):
+            continue
         raw = _read(path)
         _check_schema(raw, path)
         _reject_policy_user(raw, path, "fragment")
@@ -318,15 +347,18 @@ def load(config_root: Path = CONFIG_ROOT) -> model.MergedModel:
 
     warnings: list[str] = []
     by_name = {service.name: index for index, service in enumerate(services)}
-    for directory in sorted((config_root / "conf.d").glob("*.d")):
-        if not directory.is_dir():
+    for directory in entries:
+        if not directory.name.endswith(".d"):
             continue
         name = directory.name.removesuffix(".d")
         if name not in by_name:
-            warnings.append(model.orphan_dropin_warning(name))
+            if directory.is_dir():
+                warnings.append(model.orphan_dropin_warning(name))
             continue
         index = by_name[name]
-        for path in sorted(directory.glob("*.toml")):
+        for path in _entries(directory):
+            if not path.name.endswith(".toml"):
+                continue
             services[index] = _dropin(services[index], _read(path), path, defaults)
 
     return model.MergedModel(defaults, tuple(services), tuple(warnings))

@@ -354,7 +354,12 @@ def test_staged_install_splits_manifest_and_sets_modes():
         assert stat.S_IMODE((root / "var" / "db" / "macosctl").stat().st_mode) == 0o755
         assert fragment.is_symlink() and fragment.resolve() == manifest.resolve()
         assert cli.is_symlink() and cli.resolve() == REPO / "bin" / "macosctl"
-        assert installed_svcctl.read_bytes() == (REPO / "sbin" / "macosctl-helper").read_bytes()
+        interpreter, body = installed_svcctl.read_bytes().split(b"\n", 1)
+        assert interpreter.startswith(b"#!/") and interpreter.endswith(b" -IS")
+        usage = subprocess.run([str(installed_svcctl)], capture_output=True, text=True)
+        assert usage.returncode == 2 and "macosctl-helper" in usage.stderr, usage.stderr
+        assert Path(os.fsdecode(interpreter[2:-4])).stat().st_uid == 0
+        assert body == (REPO / "sbin" / "macosctl-helper").read_bytes().split(b"\n", 1)[1]
 
         policy_data = __import__("json").loads(policy.read_text())
         assert policy_data == {

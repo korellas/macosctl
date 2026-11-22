@@ -321,6 +321,23 @@ def test_apply_output_distinguishes_retire_from_mask():
     assert "- 정지(mask)" in result.stdout and "com.korellas.m" in result.stdout
 
 
+def test_selected_mask_and_pending_masked_retirement():
+    merged = _merged()
+    label = merged.services[0].label
+    previous = inventory.Entry(None, "30-ai.toml", "masked")
+    selected = apply_mod.select_services(
+        apply_mod.Plan(mask=(label,)), merged.services, (merged.services[0].name,)
+    )
+    assert selected.mask == (label,)
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        members = apply_mod.adopt(
+            apply_mod.Plan(retire=(label,)), root / "inventory", root,
+            {label: previous}, root / "lock",
+        )
+        assert members == {label: previous}
+
+
 if __name__ == "__main__":
     failures = 0
     for name, fn in sorted(globals().items()):

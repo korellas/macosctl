@@ -47,7 +47,7 @@ def _require_integer(value: object, field: str, service: object = None) -> int:
     return value
 
 
-def _size_bytes(value: str | None) -> int | None:
+def size_bytes(value: str | None) -> int | None:
     if value is None:
         return None
     if type(value) is not str:
@@ -90,7 +90,7 @@ def _service_document(service) -> dict:
         "group": group,
         "managed": service.managed,
         "lifecycle": lifecycle,
-        "mem_budget": _size_bytes(service.mem_budget),
+        "mem_budget": size_bytes(service.mem_budget),
         "depends_on": list(service.depends_on),
         "working_directory": working_directory,
         "source": source,
@@ -115,10 +115,13 @@ def manifest_json(merged: MergedModel) -> str:
 
 def write(merged: MergedModel, path: Path = MANIFEST_PATH) -> None:
     """Atomically replace the on-disk JSON projection."""
+    write_payload(manifest_json(merged).encode("utf-8"), path)
+
+
+def write_payload(payload: bytes, path: Path = MANIFEST_PATH) -> None:
     path = Path(path)
     fd, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
     try:
-        payload = manifest_json(merged).encode("utf-8")
         handle = os.fdopen(fd, "wb")
         fd = -1
         with handle:
