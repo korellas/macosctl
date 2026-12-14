@@ -8,10 +8,13 @@
 
 from __future__ import annotations
 
+import csv
 import re
 import subprocess
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
+
+from macosctl.model import MergedService
 
 
 @dataclass(frozen=True)
@@ -222,6 +225,49 @@ def collect_live(labels: tuple[str, ...], ports: tuple[int, ...]) -> SystemState
         **_operator_intent(errors),
         errors=errors,
     )
+
+
+def confirm_job_listeners(state: SystemState, services: tuple[MergedService, ...]) -> SystemState:
+    """일반 계정의 lsof에서 누락된 리스너만 launchd PID별로 확인한다."""
+    if state.errors.keys() & {"listeners", "processes", "installed"}:
+        return state
+    expected = {}
+    for service in services:
+        if not service.managed or state.listeners_on(service.port):
+            continue
+        job = state.jobs.get(service.label)
+        if job and job.loaded and job.pid and f"job/{service.label}" not in state.errors:
+            expected[str(job.pid)] = service.port
+    if not expected:
+        return state
+
+    argv = ["/usr/bin/nettop", "-n", "-m", "tcp", "-L", "1", "-J", "state"]
+    for pid in expected:
+        argv.extend(("-p", pid))
+    found = {}
+    try:
+        result = subprocess.run(argv, capture_output=True, text=True, timeout=5, check=True)
+        # nettop groups sockets under command.PID rows. Only the local port
+        # of a Listen row in the matching PID group proves ownership.
+        rows = csv.reader(result.stdout.splitlines(), strict=True)
+        if next(rows, None) != ["", "state", ""]:
+            return state
+        command = pid = ""
+        for row in rows:
+            if len(row) != 3 or row[2]:
+                return state
+            name, socket_state, _ = row
+            if not socket_state:
+                command, _, pid = name.rpartition(".")
+                if not command:
+                    return state
+            elif socket_state == "Listen" and pid in expected:
+                match = re.fullmatch(r"tcp[46] \S+[:.](\d+)<->\*[:.]\*", name)
+                if match and match[1] == str(expected[pid]):
+                    found[pid] = Listener(expected[pid], int(pid), command)
+    except (OSError, subprocess.SubprocessError, UnicodeError, csv.Error):
+        return state
+    return replace(state, listeners=state.listeners + tuple(found.values()))
 
 
 def _operator_intent(errors: dict[str, str]) -> dict[str, frozenset[str]]:

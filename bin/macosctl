@@ -179,13 +179,16 @@ def _wait_timeout(raw: str) -> int:
 def cmd_status(args) -> int:
     services = confd.load(args.config_root).services
     observed = _state(services)
+    machine = getattr(args, "json", False)
     if observed.errors:
         for source, error in observed.errors.items():
             print(f"관측 불가 {source}: {error}", file=sys.stderr)
-        if args.json:
+        if machine:
             return 1
+    if not machine:
+        observed = collect.confirm_job_listeners(observed, services)
     rows = status_view.build_rows(services, observed)
-    if getattr(args, "json", False):
+    if machine:
         sys.stdout.write(status_view.render_json(rows))
         return 0
     width = getattr(args, "width", None) or max(
@@ -237,6 +240,7 @@ def cmd_doctor(args) -> int:
             if known_inventory is not None else ()
         )
         state = _state(services, extra_labels=masked_inventory_labels)
+        state = collect.confirm_job_listeners(state, services)
 
     findings = doctor.diagnose_merged(merged, state, known_inventory)
     if inventory_finding is not None:
