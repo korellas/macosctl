@@ -276,6 +276,51 @@ def test_missing_boot_policy_is_not_counted_as_zero_disabled():
     assert "? boot-disabled" in status.render_text(rows, width=100, color=False)
 
 
+def test_live_status_confirms_only_the_job_port_and_preserves_json():
+    cmd = runpy.run_path(str(REPO / "bin" / "macosctl"))["cmd_status"]
+    services, observed = _fixture()
+    csv = (
+        ",state,\npython3.12.200,,\n"
+        "tcp4 127.0.0.1:8011<->*:*,Listen,\n"
+        "tcp6 *.8011<->*.*,Listen,\n"
+    )
+    with (patch.object(cmd.__globals__["confd"], "load", return_value=SimpleNamespace(services=services)),
+          patch.object(collect, "collect_live", return_value=observed),
+          patch.object(collect.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, csv)) as run):
+        output = io.StringIO()
+        with redirect_stdout(output):
+            assert cmd(SimpleNamespace(config_root=REPO, json=True)) == 0
+        assert output.getvalue() == status.render_json(status.build_rows(services, observed))
+        run.assert_not_called()
+        output = io.StringIO()
+        with redirect_stdout(output):
+            assert cmd(SimpleNamespace(config_root=REPO, json=False, width=110)) == 0
+        row = next(line for line in output.getvalue().splitlines() if "mlx-large" in line)
+        assert "RUNNING" in row and "200" in row, row
+        assert run.call_count == 1
+        argv = run.call_args.args[0]
+        assert argv[argv.index("-p"):] == ["-p", "200"]
+
+
+def test_unverified_or_conflicting_listener_stays_unverified_or_conflicting():
+    services, observed = _fixture()
+    wrong = (
+        ",state,\npython3.12.200,,\n"
+        "tcp4 *:18011<->*:*,Listen,\n"
+        "tcp4 127.0.0.1:8011<->127.0.0.1:1234,Established,\n"
+        "python3.12.999,,\ntcp4 *:8011<->*:*,Listen,\n"
+    )
+    malformed = ",state,\n200,,\ntcp4 *:8011<->*:*,Listen,\n"
+    for response in ("", wrong, malformed, OSError(), subprocess.TimeoutExpired("nettop", 5)):
+        result = subprocess.CompletedProcess([], 0, response) if isinstance(response, str) else response
+        with patch.object(collect.subprocess, "run", side_effect=[result]):
+            assert collect.confirm_job_listeners(observed, services) == observed
+    conflict = replace(observed, listeners=observed.listeners + (collect.Listener(8011, 301, "other"),))
+    with patch.object(collect.subprocess, "run") as run:
+        assert collect.confirm_job_listeners(conflict, services) == conflict
+        run.assert_not_called()
+
+
 if __name__ == "__main__":
     failures = 0
     for name, fn in sorted(globals().items()):
