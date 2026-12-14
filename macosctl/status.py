@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections import Counter
 from dataclasses import dataclass
 from typing import Iterable
 
@@ -15,9 +16,11 @@ RESET = "\033[0m"
 
 STATE_STYLE = {
     "running": ("●", "RUNNING", "\033[1;32m"),
-    "down": ("○", "DOWN", "\033[31m"),
-    "rogue": ("▲", "ROGUE", "\033[1;33m"),
-    "missing": ("×", "MISSING", "\033[1;31m"),
+    "stopped": ("○", "STOPPED", "\033[36m"),
+    "inactive": ("○", "INACTIVE", "\033[36m"),
+    "unknown": ("?", "UNKNOWN", "\033[33m"),
+    "conflict": ("▲", "CONFLICT", "\033[1;33m"),
+    "error": ("×", "ERROR", "\033[1;31m"),
     "masked": ("◎", "MASKED", "\033[95m"),
     "external": ("◇", "EXTERNAL", "\033[36m"),
 }
@@ -50,6 +53,51 @@ class Row:
     listeners: tuple[ListenerView, ...]
     disabled_override: bool | None
     source: str | None
+    display_state: str
+    display_detail: str
+    boot: str
+
+
+def _display(
+    service: model.MergedService,
+    observed: collect.SystemState,
+    job: collect.Job | None,
+    installed: bool,
+    ownership: tuple[bool | None, ...],
+) -> tuple[str, str]:
+    """Keep the operator's view independent of the schema 1 state and detail."""
+    label = service.label
+    if f"job/{label}" in observed.errors or observed.errors.keys() & {
+        "installed", "listeners", "processes"
+    }:
+        return "unknown", "observation failed"
+    if service.lifecycle == "masked":
+        if installed or (job and job.loaded):
+            return "error", "mask pending"
+        return "masked", "registration suppressed"
+    if not service.managed:
+        return "external", "observed only"
+    if any(ownership):
+        return "running", "owned listener"
+    if False in ownership:
+        return "conflict", "outside job tree"
+    if ownership or (job and job.pid):
+        return "unknown", "listener unverified"
+    if not installed:
+        return "error", "plist missing"
+    if job and job.loaded:
+        return "error", "loaded without PID"
+    if "intent" in observed.errors:
+        return "unknown", "intent unavailable"
+    if label in observed.stopped_this_boot:
+        return "stopped", "stopped this boot"
+    if "boot-policy" in observed.errors:
+        return "unknown", "boot policy unavailable"
+    if observed.disabled_overrides.get(label):
+        if label not in observed.disabled_by_macosctl:
+            return "inactive", "disable source unknown"
+        return "inactive", "not loaded"
+    return "error", "job not loaded"
 
 
 def _classify(
@@ -59,13 +107,10 @@ def _classify(
     job = observed.jobs.get(service.label)
     raw_listeners = observed.listeners_on(service.port)
     job_pid = job.pid if job else None
+    ownership = tuple(observed.listener_owned(service.label, l.pid) for l in raw_listeners)
     listeners = tuple(
-        ListenerView(
-            pid=listener.pid,
-            command=listener.command,
-            owned=bool(job_pid and observed.is_descendant(listener.pid, job_pid)),
-        )
-        for listener in raw_listeners
+        ListenerView(listener.pid, listener.command, bool(relation))
+        for listener, relation in zip(raw_listeners, ownership, strict=True)
     )
     owned = any(listener.owned for listener in listeners)
     installed = service.label in observed.installed_labels
@@ -87,6 +132,15 @@ def _classify(
 
     owned_listener = next((listener for listener in listeners if listener.owned), None)
     pid = owned_listener.pid if owned_listener else (listeners[0].pid if listeners else job_pid)
+    display_state, display_detail = _display(service, observed, job, installed, ownership)
+    if "boot-policy" in observed.errors:
+        boot = "?"
+    elif observed.disabled_overrides.get(service.label):
+        boot = "OFF"
+    elif "installed" in observed.errors:
+        boot = "?"
+    else:
+        boot = "ON" if installed else "-"
     return Row(
         name=service.name,
         label=service.label,
@@ -104,6 +158,9 @@ def _classify(
         listeners=listeners,
         disabled_override=observed.disabled_overrides.get(service.label),
         source=service.source_of("name"),
+        display_state=display_state,
+        display_detail=display_detail,
+        boot=boot,
     )
 
 
@@ -212,10 +269,11 @@ def render_text(rows: Iterable[Row], *, width: int, color: bool) -> str:
     port_width = max([len("PORT"), *(len(str(row.port)) for row in materialized)])
     pid_width = max([len("PID"), *(len(str(row.pid)) if row.pid else 1 for row in materialized)])
     group_width = max([len("GROUP"), *(len(row.group) for row in materialized)])
-    detail_width = max([len("DETAIL"), *(len(row.detail) for row in materialized)])
+    detail_width = max([len("DETAIL"), *(len(row.display_detail) for row in materialized)])
 
     columns: list[dict[str, object]] = [
         {"label": "STATE", "width": state_width, "minimum": state_width, "align": "left"},
+        {"label": "BOOT", "width": 4, "minimum": 4, "align": "left"},
         {"label": "SERVICE", "width": name_width, "minimum": 4, "align": "left"},
         {"label": "PORT", "width": port_width, "minimum": port_width, "align": "right"},
     ]
@@ -238,9 +296,10 @@ def render_text(rows: Iterable[Row], *, width: int, color: bool) -> str:
     header = format_values([(str(column["label"]), "\033[1m") for column in columns])
     output_rows = []
     for row in materialized:
-        glyph, label, escape = STATE_STYLE[row.state]
+        glyph, label, escape = STATE_STYLE[row.display_state]
         values: list[tuple[str, str | None]] = [
             (f"{glyph} {label}", escape),
+            (row.boot, None),
             (row.name, None),
             (str(row.port), None),
         ]
@@ -249,20 +308,23 @@ def render_text(rows: Iterable[Row], *, width: int, color: bool) -> str:
         if layout != "compact":
             values.append((row.group, None))
         if layout == "full":
-            values.append((row.detail, "\033[2m"))
+            values.append((row.display_detail, "\033[2m"))
         output_rows.append(format_values(values))
 
-    counts = summary(materialized)
+    counts = Counter(row.display_state for row in materialized)
     title = _paint("macosctl  SERVICES", "\033[1;36m", color)
-    primary = (
-        f"{counts['running']} running · {counts['issues']} issues · "
-        f"{counts['intentional']} intentional"
+    parts = [f"{counts[key]} {key}" for key in STATE_STYLE if counts[key]]
+    disabled = "?" if any(row.boot == "?" for row in materialized) else sum(
+        row.boot == "OFF" for row in materialized
     )
-    # 사람용 명칭은 "무엇이 막혔는지"를 말한다. JSON의 summary.overrides 키는
-    # Webtop이 소비하므로 schema 1 그대로 둔다 (_row_dict/summary 참조).
-    secondary = f"{counts['overrides']} boot-disabled"
-    combined = f"{primary}    {secondary}"
-    summary_lines = [combined] if len(combined) <= width else [primary, secondary]
+    parts.append(f"{disabled} boot-disabled")
+    summary_lines = [parts[0]]
+    for part in parts[1:]:
+        combined = f"{summary_lines[-1]} · {part}"
+        if len(combined) <= width:
+            summary_lines[-1] = combined
+        else:
+            summary_lines.append(part)
     table_width = max([_visible_length(header), *map(_visible_length, output_rows)], default=0)
     heavy = _paint("━" * min(width, table_width), "\033[90m", color)
     light = _paint("─" * min(width, table_width), "\033[90m", color)

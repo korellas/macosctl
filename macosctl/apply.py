@@ -217,6 +217,12 @@ class Result:
     masked: list[str] = field(default_factory=list)
     failed: list[tuple[str, str]] = field(default_factory=list)
 
+    def unprocessed(self, plan: Plan) -> tuple[str, ...]:
+        attempted = set(self.installed + self.masked + self.retired)
+        attempted.update(name for name, _ in self.failed)
+        targets = tuple(u.name for u in plan.touched) + plan.mask + plan.retire
+        return tuple(name for name in targets if name not in attempted)
+
     def exit_code(self) -> int:
         """부분 성공은 명시적 비정상 종료다 (2R Codex #3).
 
@@ -326,8 +332,11 @@ def _bootout_and_wait(label: str) -> bool:
     """bootout은 비동기다 — 도메인에서 사라질 때까지 기다린다.
 
     """
-    if not _job_exists(label):
+    rc = _launchctl("print", f"system/{label}").returncode
+    if rc == JOB_ABSENT_RC:
         return True
+    if rc != 0:
+        raise RuntimeError(f"작업 조회 실패 (exit {rc}) — bootout 미실행")
     _launchctl("bootout", f"system/{label}")
     deadline = time.monotonic() + BOOTOUT_TIMEOUT_SECONDS
     while time.monotonic() < deadline:
@@ -353,8 +362,9 @@ def _disabled_override(label: str) -> bool | None:
     return collect.parse_disabled_overrides(result.stdout or "").get(label, False)
 
 
-def _write_plist_atomic(target: Path, body: bytes) -> None:
-    """임시파일 → lint → atomic rename. 잘린 plist가 남는 경우를 없앤다."""
+@contextmanager
+def _prepared_plist(target: Path, body: bytes):
+    """Prepare beside the target before bootout. The caller commits with os.replace."""
     problem = plistgen.lint(body)
     if problem:
         raise ValueError(f"plist가 유효하지 않다: {problem}")
@@ -364,18 +374,18 @@ def _write_plist_atomic(target: Path, body: bytes) -> None:
         with os.fdopen(fd, "wb") as fh:
             fh.write(body)
             fh.flush()
+            if os.geteuid() == 0:
+                os.fchown(fh.fileno(), 0, 0)
+            os.fchmod(fh.fileno(), 0o644)
             os.fsync(fh.fileno())
-        os.chmod(tmp, 0o644)
-        # 운영 경로는 항상 root다 (CLI가 geteuid를 강제한다). 비-root 실행은
-        # 테스트뿐이며, 거기서 chown은 불가능하고 필요하지도 않다.
-        if os.geteuid() == 0:
-            os.chown(tmp, 0, 0)
-        os.replace(tmp, target)
-    except BaseException:
+        yield tmp
+    except BaseException as exc:
         try:
             os.unlink(tmp)
-        except OSError:
+        except FileNotFoundError:
             pass
+        except OSError as cleanup:
+            raise OSError(f"{exc} — 임시 파일 정리 실패 ({tmp}) {cleanup}") from exc
         raise
 
 
@@ -464,14 +474,24 @@ def _execute_unlocked(
         plan, inventory_path, known_inventory
     )
 
-    def persist() -> None:
-        inventory.write(inventory_path, members)
+    def persist(name: str, progress: str) -> bool:
+        # A failed write may already have renamed the inventory. Do not publish
+        # this in-memory snapshot again while processing another service.
+        try:
+            inventory.write(inventory_path, members)
+        except OSError as exc:
+            detail = f"{progress} — 인벤토리 기록 미확인, 이후 작업 중단 ({exc})"
+            result.failed.append((name, detail))
+            log(f"  실패 {name} — {detail}")
+            return False
+        return True
 
     # 락은 **서비스 단위**로 잡았다 놓는다. execute 전체를 감싸면 서비스당 최대
     # BOOTOUT_TIMEOUT_SECONDS의 대기 동안 macosctl-helper이 블록돼 `macosctl stop`이 분 단위로
     # 멎는다 (2R Fable). apply가 락을 아예 안 잡던 것이 D6 미이행이었다 (2R 양쪽).
     for unit in plan.touched:
         target = daemon_dir / f"{unit.label}.plist"
+        progress = "bootout 미실행, plist 미교체"
         try:
             with state.locked(lock_path):
                 # 관측은 bootout **전에** 해야 한다 — bootout 뒤에 보면 was_active가
@@ -487,22 +507,18 @@ def _execute_unlocked(
                     log(f"  보류 {unit.name}: runtime/boot policy 관측 불가")
                     continue
 
-                # bootout이 안 끝났는데 plist를 갈면, 그 뒤에 보이는 PID가 새 등록의
-                # 것인지 갈아치우지 못한 옛 등록의 것인지 구분할 수 없다. 기존 등록과
-                # 기존 runtime을 그대로 두고 실패로 남긴다 — 다음 apply가 재시도한다.
-                if not _bootout_and_wait(unit.label):
-                    result.failed.append(
-                        (unit.name, f"bootout이 {BOOTOUT_TIMEOUT_SECONDS}초 안에 끝나지 "
-                                    f"않았다 — plist 교체를 중단한다 (기존 등록 유지)")
-                    )
-                    log(f"  보류 {unit.name}: bootout 미완료 — 다음 apply가 재시도한다")
-                    continue
-
-                _write_plist_atomic(target, unit.body)
-                members[unit.label] = inventory.Entry(
+                entry = inventory.Entry(
                     hashlib.sha256(unit.body).hexdigest(), unit.source, "active"
                 )
-                persist()  # rename 직후 기록 — 고아 방지의 핵심
+                with _prepared_plist(target, unit.body) as tmp:
+                    progress = "기존 작업 종료 미확인, plist 미교체"
+                    if not _bootout_and_wait(unit.label):
+                        raise RuntimeError(f"bootout 제한 시간 {BOOTOUT_TIMEOUT_SECONDS}초 초과")
+                    progress = "기존 작업 부재 확인, plist 미교체, 기동 미실행"
+                    os.replace(tmp, target)
+                members[unit.label] = entry
+                if not persist(unit.name, "plist 교체 완료, 기동 미실행"):
+                    return result
 
                 if not activate_after(observation):
                     result.installed.append(unit.name)
@@ -512,8 +528,10 @@ def _execute_unlocked(
                     )
                     continue
 
+                progress = "plist 교체·인벤토리 기록 완료, 기동과 부팅 정책 확인 필요"
                 _activate_unit(unit, target, observation)
                 result.installed.append(unit.name)
+                progress = "기동 완료, 정지 기록 정리 미확인"
                 log(f"  등록 {unit.name}  ({unit.label})")
 
                 # 실제 active가 stop 의도를 이긴다 — 재부팅 부활 등으로 남은 stale
@@ -535,8 +553,9 @@ def _execute_unlocked(
             log(f"  중단 {unit.name}: {exc} — 이후 작업 생략")
             return result
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
-            result.failed.append((unit.name, str(exc)))
-            log(f"  실패 {unit.name}: {exc}")
+            detail = f"{progress} — {exc}"
+            result.failed.append((unit.name, detail))
+            log(f"  실패 {unit.name} — {detail}")
 
     # | | 은퇴 | mask |
     # | bootout | O | O |
@@ -575,14 +594,15 @@ def _execute_unlocked(
                     else previous.source
                 )
                 members[label] = inventory.Entry(None, source, "masked")
-                persist()
+                if not persist(label, "mask 대상 plist 부재 확인"):
+                    return result
                 result.masked.append(label)
                 log(f"  정지(mask) {label}")
         except state.StateCorrupt as exc:
             result.failed.append((label, str(exc)))
             log(f"  mask 중단 {label}: {exc} — 이후 작업 생략")
             return result
-        except (KeyError, OSError, ValueError) as exc:
+        except (KeyError, OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
             result.failed.append((label, str(exc)))
             log(f"  mask 실패 {label}: {exc}")
 
@@ -659,18 +679,18 @@ def _execute_unlocked(
                 # 과거 의도를 상속해 '새 서비스가 안 뜨는' 미스터리가 된다.
                 state.forget(state_path, label, boot_uuid=boot_uuid)
                 members.pop(label, None)
-                persist()
+                if not persist(label, "작업·plist 제거와 정지 기록 정리 완료"):
+                    return result
                 result.retired.append(label)
                 log(f"  은퇴 {label}")
         except state.StateCorrupt as exc:
             result.failed.append((label, str(exc)))
             log(f"  은퇴 중단 {label}: {exc} — 이후 작업 생략")
             return result
-        except OSError as exc:
+        except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
             result.failed.append((label, str(exc)))
             log(f"  은퇴 실패 {label}: {exc}")
 
-    persist()
     return result
 
 

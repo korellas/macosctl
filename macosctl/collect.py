@@ -44,20 +44,32 @@ class SystemState:
     def listeners_on(self, port: int) -> tuple[Listener, ...]:
         return tuple(l for l in self.listeners if l.port == port)
 
-    def is_descendant(self, pid: int, ancestor: int) -> bool:
+    def is_descendant(self, pid: int, ancestor: int) -> bool | None:
         """pid가 ancestor의 자손(또는 자신)인가.
 
         PID 동일성으로 소유권을 판정하면 안 된다 — run-mtplx.sh는 부트 락을 쥐기
         위해 exec을 쓰지 않고 부모 래퍼를 남기므로, launchd job PID와 포트를 쥔
-        PID가 정상적으로 다르다.
+        PID가 정상적으로 다르다. 조상 경로가 끊기거나 순환하면 소유권은 미확인이다.
         """
         seen = set()
         cur = pid
-        while cur and cur not in seen:
+        while cur:
             if cur == ancestor:
                 return True
+            if cur == 1:
+                return False
+            if cur in seen or cur not in self.ppids:
+                return None
             seen.add(cur)
-            cur = self.ppids.get(cur, 0)
+            cur = self.ppids[cur]
+        return False
+
+    def listener_owned(self, label: str, pid: int) -> bool | None:
+        job = self.jobs.get(label)
+        if job and job.pid:
+            return self.is_descendant(pid, job.pid)
+        if (job and job.loaded) or f"job/{label}" in self.errors:
+            return None
         return False
 
 

@@ -1,6 +1,7 @@
 """svc 관측 계층(manifest / collect / doctor) 단위 테스트."""
 
 import io
+import json
 import runpy
 import subprocess
 import sys
@@ -18,7 +19,7 @@ from macosctl import collect  # noqa: E402
 from macosctl import doctor  # noqa: E402
 from macosctl import inventory  # noqa: E402
 from macosctl import manifest  # noqa: E402
-from macosctl import model  # noqa: E402
+from macosctl import model, render  # noqa: E402
 
 FIXTURE = REPO / "tests" / "fixtures" / "drift-synthetic"
 
@@ -219,6 +220,13 @@ def test_masked_but_installed_is_reported_without_false_positives():
     )
     assert "masked-but-installed" in codes
     assert "unmanaged-listener" not in codes
+
+    stopped = replace(listener_state, installed_labels=frozenset(),
+                      stopped_this_boot=frozenset({masked.label}))
+    findings = doctor.diagnose_merged(_merged((masked,)), stopped, {masked.label: entry})
+    assert doctor.exit_code(findings) == 1
+    assert [f.code for f in findings] == ["stopped-by-operator"]
+    assert "start" not in findings[0].action
 
 
 def test_override_summary_is_printed_even_without_drift():
@@ -608,12 +616,28 @@ def test_loaded_without_pid_action_is_a_recreating_restart():
     assert finding.action == "macosctl restart demo --recreate"
 
 
-def test_pid_without_an_owned_listener_action_is_logs_then_waiting_restart():
+def test_pid_without_a_visible_listener_only_recommends_inspection():
     findings = doctor.diagnose(
         _demo(), _state(installed=[LABEL], jobs=_job(LABEL, pid=4242))
     )
     finding = _one(findings, "no-owned-listener")
-    assert finding.action == "macosctl logs demo 확인 후 macosctl restart demo --wait"
+    assert "macosctl logs demo" in finding.action
+    assert "restart" not in finding.action
+    assert "리스너가 없다" not in finding.detail
+
+
+def test_incomplete_process_tree_and_foreign_listener_do_not_trigger_control():
+    for parents in ({45: 46}, {45: 46, 46: 45}):
+        obs = _state(installed=[LABEL], jobs=_job(LABEL, pid=42),
+                     listeners=[collect.Listener(9999, 45, "outside")], ppids=parents)
+        findings = doctor.diagnose(_demo(), obs)
+        assert [f.code for f in findings] == ["listener-owner-unknown"], findings
+        assert "restart" not in findings[0].action and doctor.exit_code(findings) == 1
+    obs = _state(installed=[LABEL], stopped=[LABEL],
+                 listeners=[collect.Listener(9999, 45, "outside")], ppids={45: 1})
+    findings = doctor.diagnose(_demo(), obs)
+    assert [f.code for f in findings] == ["rogue-listener"], findings
+    assert "start" not in findings[0].action
 
 
 def test_stop_intent_for_this_boot_action_is_start():
@@ -621,6 +645,13 @@ def test_stop_intent_for_this_boot_action_is_start():
         _demo(), _state(installed=[LABEL], stopped=[LABEL])
     )
     assert _one(findings, "stopped-by-operator").action == "macosctl start demo"
+
+
+def test_pidless_job_with_stop_intent_does_not_recommend_restart():
+    findings = doctor.diagnose(
+        _demo(), _state(installed=[LABEL], stopped=[LABEL], jobs=_job(LABEL, pid=None))
+    )
+    assert "restart" not in _one(findings, "loaded-without-pid").action
 
 
 def test_stop_intent_from_a_previous_boot_is_already_expired_and_silent():
@@ -751,6 +782,54 @@ def test_boot_enabled_inactive_service_still_reports_not_running():
     """대조군 — 부팅 기동이 열려 있는데 안 떠 있으면 그건 여전히 장애다."""
     findings = doctor.diagnose(_demo(), _state(installed=[LABEL]))
     assert _one(findings, "not-running").action == "macosctl start demo"
+
+
+def test_published_list_comparison_is_read_only_and_separate_from_drift():
+    cmd = runpy.run_path(str(REPO / "bin" / "macosctl"))["cmd_doctor"]
+    svc = _merged_service(managed=False)
+    merged = _merged((svc, replace(svc, name="added", label="com.korellas.added")))
+    published = json.loads(render.manifest_json(merged))
+    published["services"][0]["port"] += 1
+    published["services"][1]["name"] = "old"
+    payload = json.dumps(published).encode()
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "manifest.json"
+        path.write_bytes(payload)
+        with (mock.patch.dict(cmd.__globals__, {
+            "_load_policy_model": lambda root: (merged, object()),
+            "_state": lambda services, extra_labels=(): _empty_state(),
+        }), mock.patch.object(inventory, "read", return_value={}),
+              mock.patch.object(render, "MANIFEST_PATH", path)):
+            def run():
+                output = io.StringIO()
+                with redirect_stdout(output):
+                    assert cmd(SimpleNamespace(config_root=Path("/etc/macosctl"), fixture=None)) == 0
+                return output.getvalue()
+            text = run()
+            assert "선언에만" in text and "added" in text
+            assert "게시본에만" in text and "old" in text
+            assert "내용 차이" in text and "demo" in text
+            assert path.read_bytes() == payload
+            path.write_text(render.manifest_json(merged))
+            assert "게시 목록 차이" not in run()
+            path.write_text('{"schema":1,"services":[{}]}')
+            assert "게시 목록 확인 불가" in run()
+            path.unlink()
+            assert "게시 목록 확인 불가" in run()
+
+
+def test_risk_and_unknown_sections_are_separate_and_keep_exit_code():
+    cmd = runpy.run_path(str(REPO / "bin" / "macosctl"))["cmd_doctor"]
+    merged = _merged((_merged_service(log_dir="/Volumes/logs"),))
+    for jobs in (_job(LABEL, pid=42), _job(LABEL, pid=None)):
+        obs = _state(installed=[LABEL], jobs=jobs)
+        output = io.StringIO()
+        with (mock.patch.dict(cmd.__globals__, {"_load_policy_model": lambda root: (merged, object())}),
+              mock.patch.object(collect, "collect_fixture", return_value=obs), redirect_stdout(output)):
+            assert cmd(SimpleNamespace(config_root=Path("/etc/macosctl"), fixture=FIXTURE)) == 1
+        text = output.getvalue()
+        assert "잠재 위험 1건" in text and "게시 목록" not in text
+        assert ("관측 불가 1건" if jobs[LABEL].pid else "드리프트 1건") in text
 
 
 if __name__ == "__main__":

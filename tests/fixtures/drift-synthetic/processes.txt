@@ -3,3 +3,4 @@
 201 200 00:01:00 /usr/bin/python3 -m example.worker --port 18001
 202 204 00:01:00 /usr/bin/python3 -m example.gateway --port 14000
 203 200 00:01:00 /usr/bin/python3 -m example.worker --port 18002
+204 1 00:01:00 /bin/sh run-gateway.sh

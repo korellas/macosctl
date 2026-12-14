@@ -205,6 +205,7 @@ def test_cli_apply_dry_run_scopes_to_named_service():
     assert result.returncode == 0, output
     assert "demo" in output
     assert "log-rotate" not in output
+    assert "Webtop" in output and "갱신하지" in output
 
 
 def test_select_services_removes_every_unselected_action():
@@ -560,13 +561,13 @@ def test_execute_keeps_inventory_entry_when_plist_write_fails():
     """
     from macosctl import apply
 
-    original_write = apply._write_plist_atomic
+    original_write = apply._prepared_plist
     original_lc = apply._launchctl
 
     def boom(target, body):
         raise OSError("ENOSPC")
 
-    apply._write_plist_atomic = boom
+    apply._prepared_plist = boom
     apply._launchctl = _fake_launchctl([])
     try:
         with tempfile.TemporaryDirectory() as tmp:
@@ -594,7 +595,7 @@ def test_execute_keeps_inventory_entry_when_plist_write_fails():
                 f"쓰기 실패로 인벤토리 고아가 생겼다: {members}"
             )
     finally:
-        apply._write_plist_atomic = original_write
+        apply._prepared_plist = original_write
         apply._launchctl = original_lc
 
 
@@ -1320,6 +1321,7 @@ def test_bootstrap_return_code_does_not_substitute_for_a_real_pid():
         result, _, _, _ = _run_apply(hollow_bootstrap, Path(tmp))
         assert result.installed == [], result.installed
         assert result.failed, "PID 없는 bootstrap을 성공으로 기록했다"
+        assert "인벤토리 기록 완료" in result.failed[0][1]
         assert inner.pid is None
 
 
@@ -1337,6 +1339,7 @@ def test_unit_whose_bootout_never_finishes_is_left_completely_untouched():
     try:
         with tempfile.TemporaryDirectory() as tmp:
             tmpdir = Path(tmp)
+            inventory.write(tmpdir / "inventory", _entries([LABEL]))
             result, body, daemon_dir, state_path = _run_apply(inner, tmpdir)
             inv_path = tmpdir / "inventory"
 
@@ -1441,15 +1444,18 @@ def test_format_only_noop_preserves_helper_authorization():
 
 def test_unobservable_runtime_prevents_bootout_of_active_disabled_job():
     inner = ApplyFakeLaunchd(loaded=True, pid=100, disabled=True)
-    def fail_first_print(*args):
-        if args[0] == "print" and "print" not in inner.verbs():
+    def fail_print(*args):
+        if args[0] == "print" and inner.verbs().count("print") == successful_queries:
             inner.calls.append(args)
             return subprocess.CompletedProcess(args, 64, "", "unavailable")
         return inner(*args)
-    with tempfile.TemporaryDirectory() as tmp:
-        result, _, _, _ = _run_apply(fail_first_print, Path(tmp))
-    assert result.failed and inner.pid == 100
-    assert "bootout" not in inner.verbs()
+    for successful_queries in (0, 1):
+        inner.calls.clear()
+        with tempfile.TemporaryDirectory() as tmp:
+            result, _, dd, _ = _run_apply(fail_print, Path(tmp))
+            assert result.failed and inner.pid == 100
+            assert "bootout" not in inner.verbs()
+            assert list(dd.iterdir()) == [dd / f"{LABEL}.plist"]
 
 
 def test_state_unreadable_after_first_service_stops_the_batch():
@@ -1474,6 +1480,7 @@ def test_state_unreadable_after_first_service_stops_the_batch():
             result = apply.execute(apply.Plan(create=tuple(units)), inv, root, root / "state",
                                    lock_path=root / "lock", apply_lock_path=root / "apply.lock")
         assert result.installed == ["one"] and result.failed == [("two", "state unavailable")]
+        assert result.unprocessed(apply.Plan(create=tuple(units))) == ("three",)
         assert set(inventory.read(inv)) == {"com.korellas.one"}
         assert not (root / "com.korellas.three.plist").exists()
 
@@ -1493,6 +1500,65 @@ def test_completed_periodic_job_requires_successful_registration():
                 assert print_rc != 0
             else:
                 assert print_rc == 0
+
+
+def test_preparation_failures_leave_the_running_job_and_plist_untouched():
+    from unittest.mock import patch
+
+    for operation in (
+        patch.object(plistgen, "lint", return_value="invalid"),
+        patch.object(tempfile, "mkstemp", side_effect=OSError("ENOSPC")),
+        patch.object(os, "fchmod", side_effect=PermissionError("denied")),
+        patch.object(os, "fsync", side_effect=OSError("I/O")),
+    ):
+        fake = ApplyFakeLaunchd(loaded=True, pid=100, disabled=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            inventory.write(root / "inventory", _entries([LABEL]))
+            with operation:
+                result, _, daemon_dir, _ = _run_apply(fake, root)
+            assert result.exit_code() == 1
+            assert "bootout" not in fake.verbs() and fake.pid == 100 and fake.disabled
+            target = daemon_dir / f"{LABEL}.plist"
+            assert list(daemon_dir.iterdir()) == [target] and target.read_bytes() == b"<plist></plist>"
+            assert inventory.read(root / "inventory") == _entries([LABEL])
+
+
+def test_bootout_sees_complete_staged_file_and_failed_rename_is_reported():
+    from unittest.mock import patch
+
+    fake = ApplyFakeLaunchd(loaded=True, pid=100)
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        dd = root / "daemons"
+        target = dd / f"{LABEL}.plist"
+        def observe(*args):
+            if args[0] == "bootout":
+                staged, = (p for p in dd.iterdir() if p != target)
+                assert plistlib.loads(staged.read_bytes())["Label"] == LABEL
+                assert staged.stat().st_mode & 0o777 == 0o644
+                assert target.read_bytes() == b"<plist></plist>"
+            return fake(*args)
+        with patch.object(os, "replace", side_effect=OSError("rename failed")):
+            result, _, _, _ = _run_apply(observe, root)
+        assert result.exit_code() == 1 and "bootout" in fake.verbs()
+        assert "plist 미교체" in result.failed[0][1]
+        assert list(dd.iterdir()) == [target]
+        assert "bootstrap" not in fake.verbs()
+
+
+def test_inventory_failure_after_replace_does_not_retry_or_activate():
+    from unittest.mock import patch
+
+    fake = ApplyFakeLaunchd(loaded=True, pid=100)
+    with tempfile.TemporaryDirectory() as tmp:
+        with patch.object(inventory, "write", side_effect=OSError("disk full")) as write:
+            result, body, dd, _ = _run_apply(fake, Path(tmp))
+        assert result.exit_code() == 1 and write.call_count == 1
+        assert (dd / f"{LABEL}.plist").read_bytes() == body
+        assert "plist 교체 완료" in result.failed[0][1]
+        assert "인벤토리 기록 미확인" in result.failed[0][1]
+        assert "bootstrap" not in fake.verbs()
 
 
 if __name__ == "__main__":

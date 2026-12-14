@@ -224,23 +224,16 @@ def _diagnose_service(svc: Service, state: SystemState) -> list[Finding]:
                 "plist-missing",
                 svc.name,
                 f"매니페스트에 있으나 {svc.label}.plist가 설치돼 있지 않다",
-                "sudo macosctl apply",
+                "포트 소유자와 등록 대상을 먼저 확인할 것" if listeners else "sudo macosctl apply",
             )
         )
 
     job_pid = job.pid if job else None
-    owned = tuple(l for l in listeners if job_pid and state.is_descendant(l.pid, job_pid))
-    foreign = tuple(l for l in listeners if l not in owned)
+    ownership = tuple(state.listener_owned(svc.label, l.pid) for l in listeners)
+    owned = any(ownership)
+    foreign = [l for l, relation in zip(listeners, ownership, strict=True) if relation is False]
 
-    # ④⑤ 포트를 쥔 프로세스가 launchd job 트리 밖이다.
-    #
-    # 한 포트를 두 프로세스가 동시에 바인드할 수는 없으므로, 판정을 가르는 것은
-    # "포트에 누가 더 있는가"가 아니라 **launchd job이 살아 있는가**다.
-    #
-    #   · job 없음      → rogue-listener      (순수 우회 기동)
-    #   · job 살아 있음 → duplicate-instance  (인스턴스가 둘, 그중 launchd 것이
-    #                                          서빙하지 못하고 있다)
-    if foreign and not owned:
+    if listeners and not owned:
         job_alive = bool(job and job.loaded and job.pid)
         if not svc.managed:
             if getattr(svc, "lifecycle", "active") != "masked":
@@ -249,19 +242,30 @@ def _diagnose_service(svc: Service, state: SystemState) -> list[Finding]:
                         "unmanaged-listener",
                         svc.name,
                         f"managed=false인데 :{svc.port}에 프로세스가 떠 있다 "
-                        f"(pid {', '.join(str(l.pid) for l in foreign)}) — 수동 기동으로 보인다",
+                        f"(pid {', '.join(str(l.pid) for l in listeners)})",
                         "정상 운영이면 조치 불요",
                     )
                 )
+            elif stopped and job_pid is None:
+                findings.append(Finding(
+                    "stopped-by-operator", svc.name,
+                    f"이번 부팅에서 정지한 서비스의 포트 :{svc.port}에 리스너가 있다",
+                    "포트 소유자를 확인할 것",
+                ))
+        elif not foreign:
+            findings.append(Finding(
+                "listener-owner-unknown", svc.name,
+                f":{svc.port} 리스너와 launchd 작업의 관계를 확인할 수 없다",
+                "프로세스 조회 권한과 상위 PID를 확인할 것",
+            ))
         elif job_alive:
             findings.append(
                 Finding(
                     "duplicate-instance",
                     svc.name,
                     f"launchd job(pid {job.pid})은 살아 있으나 :{svc.port}은 관리 밖 "
-                    f"프로세스({', '.join(str(l.pid) for l in foreign)})가 쥐고 있다 — "
-                    f"launchd 인스턴스가 서빙하지 못하는 상태다",
-                    f"관리 밖 프로세스를 내린 뒤 macosctl restart {svc.name}",
+                    f"프로세스({', '.join(str(l.pid) for l in foreign)})가 쥐고 있다",
+                    "포트 소유자와 서비스 실행 방식을 확인할 것",
                 )
             )
         else:
@@ -271,7 +275,7 @@ def _diagnose_service(svc: Service, state: SystemState) -> list[Finding]:
                     svc.name,
                     f":{svc.port}을 관리 밖 프로세스가 쥐고 있다 "
                     f"(pid {', '.join(str(l.pid) for l in foreign)})",
-                    f"관리 밖 프로세스를 내린 뒤 macosctl start {svc.name}",
+                    "포트 소유자와 서비스 실행 방식을 확인할 것",
                 )
             )
 
@@ -288,13 +292,13 @@ def _diagnose_service(svc: Service, state: SystemState) -> list[Finding]:
     # 다른 부팅의 의도는 boot session UUID 불일치로 이미 만료돼 여기까지 오지
     # 않는다 — 재부팅이 RunAtLoad로 되살린 서비스에 대고 "정지시켰다"고 말하던
     # 오탐이 그 경로였다.
-    if stopped and (listeners or job_pid is not None):
+    if stopped and job_pid is not None:
         findings.append(
             Finding(
                 "stale-stop-mark",
                 svc.name,
                 "이번 부팅의 정지 의도가 남아 있는데 실제로는 실행 중이다",
-                f"macosctl start {svc.name}",
+                f"macosctl start {svc.name}" if owned and svc.managed else "실행 상태와 정지 기록을 확인할 것",
             )
         )
 
@@ -309,7 +313,7 @@ def _why_not_serving(
     None은 "runtime 계층에는 할 말이 없다"는 뜻이다 — boot policy 축의 판정은
     _diagnose_overrides가 실제 정책과 provenance를 대조해 따로 내린다.
     """
-    if stopped:
+    if stopped and not (job and job.loaded):
         # 이번 부팅의 정지 의도가 boot policy보다 구체적이다. 두 축이 모두 내려가
         # 있어도 운영자가 마지막으로 표명한 쪽을 조치로 삼는다.
         return Finding(
@@ -336,16 +340,15 @@ def _why_not_serving(
         return Finding(
             "loaded-without-pid",
             svc.name,
-            f"launchd에 job은 있으나 PID가 없다 (state={job.state}) — "
-            f"재등록 없이는 복구되지 않는다",
-            f"macosctl restart {svc.name} --recreate",
+            f"launchd에 job은 있으나 PID가 없다 (state={job.state})",
+            "등록 상태와 정지 기록을 확인할 것" if stopped else f"macosctl restart {svc.name} --recreate",
         )
     return Finding(
         "no-owned-listener",
         svc.name,
-        f"PID {job_pid}는 살아 있으나 :{svc.port}에 리스너가 없다 — "
-        f"프로세스가 기동 중이거나 바인드에 실패한 상태다",
-        f"macosctl logs {svc.name} 확인 후 macosctl restart {svc.name} --wait",
+        f"PID {job_pid} 실행 중, :{svc.port} 리스너 미확인 — "
+        "기동 중이거나 실행 계정에 따라 조회가 제한될 수 있다",
+        f"macosctl logs {svc.name} 및 포트 조회 권한 확인",
     )
 
 
@@ -359,7 +362,7 @@ def _diagnose_overrides(
     다른 축이므로, 어긋남에도 세 가지 다른 의미가 있다:
 
       · 실제 disabled + 출처 있음  → 의도한 상태다. 침묵한다.
-      · 실제 disabled + 출처 없음  → 아무도 의도하지 않았다. 되돌린다.
+      · 실제 disabled + 출처 없음  → 차단한 주체를 알 수 없다.
       · 실제 enabled  + 출처 있음  → 출처가 낡았다. 다시 맞춘다.
 
     launchctl에는 오버라이드 **항목**을 삭제하는 verb가 없다 — enable/disable은 값
@@ -394,8 +397,7 @@ def _diagnose_overrides(
             findings.append(Finding(
                 "declared-but-disabled",
                 label,
-                f"{svc.name}은 managed로 선언됐는데 아무도 의도하지 않은 disabled "
-                f"오버라이드가 남아 있다 — 재부팅해도 뜨지 않는다",
+                f"{svc.name}의 자동 시작이 차단돼 있지만 macosctl 조작 기록이 없다",
                 f"macosctl enable {svc.name}",
             ))
         elif provenance and not disabled:
@@ -412,5 +414,5 @@ def _diagnose_overrides(
 
 
 def exit_code(findings: tuple[Finding, ...]) -> int:
-    """0=정상, 1=드리프트 있음. 훅/CI에서 재사용할 수 있게 한다."""
+    """기존 자동화 계약에 따라 운영자 정지와 잠재 위험도 종료 코드 1을 유지한다."""
     return 1 if findings else 0

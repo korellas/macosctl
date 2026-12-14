@@ -41,11 +41,17 @@ runtime/boot 제어는 `sudo` 없이 실행한다. CLI가 NOPASSWD sudo로 helpe
 
 ```bash
 macosctl status      # 선언·등록·실제를 한 표로
-macosctl doctor      # 셋이 어긋난 곳을 짚어준다 (exit 1 = 드리프트 있음)
+macosctl doctor      # 불일치와 확인이 필요한 항목을 구분해 보여준다
 macosctl logs <name> # 해당 서비스의 launchd 로그
 ```
 
-`macosctl doctor`가 조용하면 정상이다. 뭔가 말하면 그 줄에 조치가 함께 나온다.
+`status`의 `STATE`는 현재 상태, `BOOT`는 자동 시작 정책이다. `RUNNING`은 관리
+프로세스나 그 자손이 선언 포트를 소유한다는 뜻이다. `STOPPED`에는 이번 부팅의
+정지 기록이 있다. `INACTIVE`는 자동 시작이 차단되고 현재 실행 중이지 않은 상태로,
+수동 기동 이후 장애가 있었는지는 알 수 없다. `status --json`은 기존 분류와 집계를 유지한다.
+
+`doctor`는 드리프트, 관측 불가, 운영자 정지, 잠재 위험을 구분한다. 이 중 하나라도
+있으면 종료 코드는 1이다. Webtop 게시 목록과 현재 선언의 차이는 종료 코드에 영향을 주지 않는다.
 
 ## 새 서비스 올리기
 
@@ -99,8 +105,8 @@ macosctl restart <name> --wait     # 선언 포트를 실제로 잡을 때까지
 
 boot 설정은 어느 쪽이든 보존된다. `apply`는 필요 없다.
 
-모델 서버는 재기동에 수 분이 걸린다(가중치 재로딩). `macosctl status`가 그동안 `down`으로
-보이는 것은 정상이다.
+모델 가중치를 읽는 동안이나 다른 계정의 포트가 보이지 않을 때는 `UNKNOWN`이 표시될 수
+있다. 로그와 포트 조회 권한을 먼저 확인한다. `--wait`도 포트 소유를 확인해야 성공한다.
 
 ## 설정을 고쳤는데 반영이 안 될 때
 
@@ -122,8 +128,12 @@ sudo macosctl apply --dry-run
 sudo macosctl apply
 ```
 
-`--dry-run`은 "변경 → 재기동한다"를 서비스별로 보여준다. 모델 서버가 목록에 있으면
-그만큼 서빙이 멎는다는 뜻이니, 시점을 고를 수 있다.
+`--dry-run`으로 교체 대상을 확인한다. 실제 적용은 서비스마다 plist 검증과 임시 파일
+준비를 끝낸 뒤 기존 작업을 내린다. 교체 후 실패하면 자동으로 되돌리지 않는다.
+실패한 단계와 미처리 대상을 확인하고 `status`와 `doctor`로 다시 진단한다.
+
+`apply --service <name>`은 Webtop의 전역 목록을 유지한다. 전체 적용이 성공하면
+변경이 없는 경우에도 선언 목록을 게시한다.
 
 ---
 
@@ -141,22 +151,18 @@ sudo macosctl apply
 
 ## 트러블슈팅
 
-**`macosctl doctor`가 `rogue-listener`라고 한다**
-포트를 launchd 밖 프로세스가 쥐고 있다. `macosctl status`의 PID를 확인해 그 프로세스를
-내리고 `macosctl start <name>`.
-
-**`duplicate-instance`라고 한다**
-launchd 잡은 살아 있는데 포트는 남이 쥐고 있다. **가장 위험한 형태다** — 프로세스가
-죽지 않았으니 `KeepAlive`가 개입하지 않고, `launchctl print`는 `running`이라고
-보고한다. 관리 밖 프로세스를 내리고 `macosctl restart <name>`.
+**`macosctl status`에 `CONFLICT`가 보인다**
+관리 작업 밖에서 선언 포트를 사용 중이다. `doctor`는 관리 작업의 PID가 확인되면
+`duplicate-instance`로, 작업이 없으면 `rogue-listener`로 표시한다. 프로세스를
+내리기 전에 포트 소유자와 서비스 실행 방식을 확인한다.
 
 **`macosctl stop` 했는데 재부팅하니 다시 떠 있다**
 정상이다. `stop`의 수명은 재부팅까지다(`bootout`은 런타임 상태만 지우고 plist는
 남는다). 재부팅을 넘기려면 `macosctl disable`.
 
 **`macosctl apply`가 "인벤토리가 없다"고 한다**
-최초 1회 `sudo macosctl apply --adopt`로 현재 설치본을 승계한다. 멱등이라 여러 번 돌려도
-된다.
+`sudo macosctl apply --adopt`로 현재 설치본을 인벤토리에 기록한다. Webtop에는 현재
+선언 목록을 게시한다. 설치 파일과 실행 상태는 그대로이므로 선언과의 차이는 남을 수 있다.
 
 **서비스가 안 뜨고 로그도 비어 있다**
 `macosctl logs <name>`이 먼저다. 의존 포트를 기다리는 중이면 `Dependencies not ready`가

@@ -99,17 +99,13 @@ def test_service_lock_is_held_per_service_not_globally():
                 apply.Unit("com.korellas.a", "a", b"a"),
                 apply.Unit("com.korellas.b", "b", b"b"),
             )
-            original_write = apply._write_plist_atomic
-            apply._write_plist_atomic = lambda path, body: path.write_bytes(body)
-            try:
+            with mock.patch.object(apply.plistgen, "lint", return_value=None):
                 apply.execute(
                     apply.Plan(create=units), inventory_path=d / "inv",
                     daemon_dir=dd, state_path=d / "state",
                     lock_path=d / "service.lock", apply_lock_path=d / "apply.lock",
                     log=lambda *_: None,
                 )
-            finally:
-                apply._write_plist_atomic = original_write
     finally:
         apply.state.locked, apply._launchctl = original_locked, original_launchctl
 
@@ -329,12 +325,18 @@ def test_cli_writer_lock_covers_load_migration_plan_execute_and_render():
     ]
 
 
-def test_manifest_is_written_after_noop_and_adopt_but_not_partial_failure():
+def test_manifest_is_written_after_full_noop_and_adopt_but_not_selection_or_failure():
     namespace = runpy.run_path(str(REPO / "bin" / "macosctl"))
     inner = namespace["_cmd_apply_body"]
-    merged = _empty_merged()
+    service = model.MergedService(
+        name="a", label="com.korellas.a", port=1234, group="demo", managed=True,
+        exec_argv=("/usr/bin/true",), depends_on=(), mem_budget=None, env=(),
+        working_directory="/tmp", lifecycle="active",
+        sources=(model.Provenance("name", "a.toml"),),
+    )
+    merged = model.MergedModel(_empty_merged().defaults, (service,), ())
 
-    def run(plan, *, adopt=False, result=None):
+    def run(plan, *, adopt=False, selected=False, result=None):
         writes = []
         with tempfile.TemporaryDirectory() as tmp, \
              mock.patch.object(namespace["os"], "geteuid", return_value=0), \
@@ -351,14 +353,22 @@ def test_manifest_is_written_after_noop_and_adopt_but_not_partial_failure():
              mock.patch.dict(inner.__globals__, {
                  "_read_policy_for_apply": lambda args: object(),
              }):
-            with redirect_stdout(io.StringIO()):
-                code = inner(_cli_args(Path(tmp), adopt=adopt), apply)
+            args = _cli_args(Path(tmp), adopt=adopt)
+            args.service = ["a"] if selected else []
+            with redirect_stdout(io.StringIO()) as output:
+                code = inner(args, apply)
+            if selected:
+                assert "Webtop" in output.getvalue() and "갱신하지" in output.getvalue()
+            if adopt:
+                assert "승계 완료" in output.getvalue() and "동기화는 수행하지" in output.getvalue()
         return code, writes
 
     assert run(apply.Plan()) == (0, ["write"])
-    assert run(apply.Plan(), adopt=True) == (0, ["write"])
     failed = apply.Result(failed=[("a", "boom")])
     changed = apply.Plan(changed=(apply.Unit("com.korellas.a", "a", b"x"),))
+    assert run(changed, adopt=True) == (0, ["write"])
+    assert run(apply.Plan(), selected=True) == (0, [])
+    assert run(changed, selected=True) == (0, [])
     assert run(changed, result=failed) == (1, [])
 
 
@@ -375,7 +385,10 @@ def test_partial_failure_output_promises_no_automatic_retry():
     namespace = runpy.run_path(str(REPO / "bin" / "macosctl"))
     inner = namespace["_cmd_apply_body"]
     merged = _empty_merged()
-    changed = apply.Plan(changed=(apply.Unit("com.korellas.a", "a", b"x"),))
+    changed = apply.Plan(changed=(
+        apply.Unit("com.korellas.a", "a", b"x"),
+        apply.Unit("com.korellas.b", "b", b"y"),
+    ))
     failed = apply.Result(failed=[("a", "bootstrap 후 PID를 확인할 수 없다")])
 
     with tempfile.TemporaryDirectory() as tmp, \
@@ -398,6 +411,7 @@ def test_partial_failure_output_promises_no_automatic_retry():
     text = output.getvalue()
     assert code == 1, text
     assert "부분 실패" in text, text
+    assert "미처리  b" in text, text
     assert "재시도" not in text, f"거짓 자동 재시도 약속이 남아 있다: {text}"
     assert "다음 apply" not in text, f"거짓 자동 재시도 약속이 남아 있다: {text}"
     assert "다시 진단" in text, f"현재 상태 재진단 안내가 없다: {text}"

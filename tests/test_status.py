@@ -3,9 +3,15 @@
 from __future__ import annotations
 
 import json
+import io
+import runpy
 import subprocess
 import sys
+from contextlib import redirect_stderr, redirect_stdout
+from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
@@ -78,11 +84,11 @@ def test_build_rows_classifies_every_human_status():
 
     rows = status.build_rows(services, observed)
 
-    assert {row.name: row.state for row in rows} == {
+    assert {row.name: row.display_state for row in rows} == {
         "litellm": "running",
-        "mlx-large": "down",
-        "ollama": "rogue",
-        "postgres": "missing",
+        "mlx-large": "unknown",
+        "ollama": "conflict",
+        "postgres": "error",
         "redis": "masked",
         "dev-proxy": "external",
     }
@@ -112,10 +118,10 @@ def test_render_text_uses_approved_badges_and_right_aligned_numbers():
     output = status.render_text(status.build_rows(services, observed), width=100, color=False)
 
     for badge in (
-        "● RUNNING", "○ DOWN", "▲ ROGUE", "× MISSING", "◎ MASKED", "◇ EXTERNAL"
+        "● RUNNING", "? UNKNOWN", "▲ CONFLICT", "× ERROR", "◎ MASKED", "◇ EXTERNAL"
     ):
         assert badge in output
-    assert "STATE" in output and "SERVICE" in output and "PORT" in output
+    assert "STATE" in output and "SERVICE" in output and "PORT" in output and "BOOT" in output
     assert ":4000" not in output
     assert "\x1b[" not in output
 
@@ -203,6 +209,71 @@ def test_json_summary_keeps_the_schema_1_overrides_key():
     )
     assert payload["schema"] == 1
     assert "overrides" in payload["summary"]
+
+
+def test_runtime_and_boot_are_independent_and_schema_one_is_unchanged():
+    svc = _service("demo", 9999)
+    label = svc.label
+    observed = collect.SystemState(
+        frozenset({label}), {}, (), {}, {label: True},
+        disabled_by_macosctl=frozenset({label}),
+    )
+    stopped = replace(observed, stopped_this_boot=frozenset({label}))
+    old_json = status.render_json(status.build_rows([svc], observed))
+    assert status.render_json(status.build_rows([svc], stopped)) == old_json
+    data = json.loads(old_json)
+    assert data["summary"]["issues"] == 1 and data["services"][0]["state"] == "down"
+    assert data["services"][0]["detail"] == "process absent"
+    for snap, badge in (
+        (observed, "INACTIVE"), (stopped, "STOPPED"),
+        (replace(observed, jobs={label: collect.Job(label, True)}), "ERROR"),
+        (replace(observed, jobs={label: collect.Job(label, True, pid=1)},
+                 listeners=(collect.Listener(9999, 1, "demo"),)), "RUNNING"),
+    ):
+        for width in (40, 80, 110):
+            output = status.render_text(status.build_rows([svc], snap), width=width, color=False)
+            row = next(line for line in output.splitlines() if "demo" in line)
+            assert badge in row and "OFF" in row and len(row) <= width, row
+
+
+def test_unconfirmed_owner_is_not_a_conflict_and_live_mask_is_not_suppressed():
+    svc = _service("demo", 9999)
+    snap = collect.SystemState(
+        frozenset({svc.label}), {svc.label: collect.Job(svc.label, True, pid=20)},
+        (collect.Listener(9999, 31, "child"),), {31: 30}, {},
+    )
+    row = status.build_rows([svc], snap)[0]
+    assert row.display_state == "unknown" and row.state == "rogue"
+    assert status.build_rows([svc], replace(snap, ppids={31: 1}))[0].display_state == "conflict"
+    masked = replace(svc, managed=False, lifecycle="masked")
+    pending = status.build_rows([masked], replace(snap, ppids={31: 20}))[0]
+    assert pending.display_state == "error" and pending.state == "masked"
+
+
+def test_incomplete_snapshot_keeps_human_row_and_rejects_json():
+    cmd = runpy.run_path(str(REPO / "bin" / "macosctl"))["cmd_status"]
+    svc = _service("demo", 9999)
+    for failure in ("job/" + svc.label, "listeners"):
+        snap = collect.SystemState(frozenset(), {}, (), {}, {}, errors={failure: "denied"})
+        for machine in (False, True):
+            output = io.StringIO()
+            with (patch.dict(cmd.__globals__, {"_state": lambda services: snap}),
+                  patch.object(cmd.__globals__["confd"], "load",
+                               return_value=SimpleNamespace(services=(svc,))),
+                  redirect_stdout(output), redirect_stderr(io.StringIO())):
+                assert cmd(SimpleNamespace(config_root=REPO, json=machine)) == 1
+            if machine:
+                assert not output.getvalue()
+            else:
+                assert "UNKNOWN" in output.getvalue() and "demo" in output.getvalue()
+
+
+def test_missing_boot_policy_is_not_counted_as_zero_disabled():
+    services, observed = _fixture()
+    snap = replace(observed, disabled_overrides={}, errors={"boot-policy": "denied"})
+    rows = status.build_rows(services, snap)
+    assert rows[0].display_state == "running" and all(row.boot == "?" for row in rows)
+    assert "? boot-disabled" in status.render_text(rows, width=100, color=False)
 
 
 if __name__ == "__main__":
